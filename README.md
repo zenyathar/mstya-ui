@@ -1,6 +1,6 @@
 # MSTYA UI — Nordic Soul
 
-Current development milestone: **0.0.5-alpha.1**. See [Theme Core](docs/theme-alpha1.md) for user configuration and [First Blood](docs/skse-alpha3.md) for the SKSE build.
+Current development milestone: **0.0.5-alpha.2**. See [Built-in Atlas](docs/texture-alpha2.md) for texture configuration and QA, [Theme Core](docs/theme-alpha1.md) for general theme configuration, and [First Blood](docs/skse-alpha3.md) for the SKSE build.
 
 ## Historical milestone: 0.0.2 — native ABI foundation
 
@@ -45,3 +45,9 @@ First Blood now has a reload-safe experimental SKSE overlay; see
 configures colors, dimensions and anchoring for the game and both previews.
 See [docs/theme-alpha1.md](docs/theme-alpha1.md) for format and deployment.
 Earlier sections above describe historical milestones.
+
+## Nordic Soul / Built-in Atlas (v0.0.5-alpha.2)
+
+Optional `texture=nordic` enables the immutable atlas; `texture=none` retains
+solid colors. Both previews and the SKSE overlay consume the same UVs.
+See [texture-alpha2.md](docs/texture-alpha2.md) for build and deployment.

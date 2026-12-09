@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 use mstya_core::StateStore;
 use mstya_layout::Viewport;
-use mstya_render_api::{DrawError, DrawList, Quad, Rect};
+use mstya_render_api::{AtlasRegion, DrawError, DrawList, Quad, Rect, UvRect};
 mod theme;
 pub use theme::{Theme, ThemeError, MAX_THEME_BYTES};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,6 +47,9 @@ fn build_inner(
     let Some(s) = store.visible_snapshot() else {
         return Ok(());
     };
+    let uv = |region: AtlasRegion| {
+        if theme.textured { region.uv() } else { UvRect::default() }
+    };
     let v = s.vitals;
     for (i, (v, r)) in [v.magicka, v.health, v.stamina]
         .into_iter()
@@ -62,6 +65,7 @@ fn build_inner(
         out.push(Quad {
             rect: r,
             color: theme.outline,
+            uv: uv(AtlasRegion::Metal),
         })?;
         let inset = (r.h * theme.inset_ratio).max(0.25).min(r.w.min(r.h) * 0.45);
         let inner = Rect {
@@ -73,6 +77,7 @@ fn build_inner(
         out.push(Quad {
             rect: inner,
             color: theme.background,
+            uv: uv(AtlasRegion::Track),
         })?;
         if f > 0. {
             let w = inner.w * f;
@@ -80,6 +85,7 @@ fn build_inner(
                 out.push(Quad {
                     rect: Rect { w, ..inner },
                     color: theme.fill[i],
+                    uv: uv(AtlasRegion::Fill).crop_x(f),
                 })?;
             }
         }
@@ -156,6 +162,33 @@ mod tests {
             build_frame(&s, 1920, 1080, &t, &mut d),
             Err(FrameError::InvalidTheme)
         );
+        assert!(d.quads().is_empty());
+    }
+    #[test]
+    fn texture_crop_and_fixed_geometry() {
+        let mut s = StateStore::new();
+        let mut d = DrawList::new();
+        let mut t = Theme::default();
+        scene(&mut s, false, 50.);
+        build_frame(&s, 1920, 1080, &t, &mut d).unwrap();
+        let solid = d.quads().to_vec();
+        t.textured = true;
+        build_frame(&s, 1920, 1080, &t, &mut d).unwrap();
+        assert_eq!(d.quads().len(), solid.len());
+        for (a, b) in d.quads().iter().zip(&solid) {
+            assert_eq!(a.rect, b.rect);
+            assert_eq!(a.color, b.color);
+            assert_eq!(b.uv, UvRect::default());
+        }
+        assert_eq!(d.quads()[0].uv, AtlasRegion::Metal.uv());
+        assert_eq!(d.quads()[1].uv, AtlasRegion::Track.uv());
+        assert_eq!(d.quads()[2].uv, AtlasRegion::Fill.uv().crop_x(0.5));
+        scene(&mut s, false, 25.);
+        build_frame(&s, 1920, 1080, &t, &mut d).unwrap();
+        assert_eq!(d.quads()[2].uv, AtlasRegion::Fill.uv().crop_x(0.25));
+        assert_eq!(d.quads()[2].rect.w, solid[2].rect.w * 0.5);
+        s.transition(Transition::BeginLoad).unwrap();
+        build_frame(&s, 1920, 1080, &t, &mut d).unwrap();
         assert!(d.quads().is_empty());
     }
     #[test]

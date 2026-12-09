@@ -3,7 +3,7 @@
 mod overlay;
 mod game;
 use crate::mesh::{Mesh, MeshError, Vertex, MAX_VERTICES};
-use mstya_ffi::AbiFrame;
+use mstya_ffi::{atlas, AbiFrame, UvRect};
 pub use overlay::{run_overlay_self_test, OverlayRenderer};
 use std::{
     marker::PhantomData,
@@ -129,6 +129,8 @@ struct Pipeline {
     buffer: Com<ID3D11Buffer>,
     blend: Com<ID3D11BlendState>,
     raster: Com<ID3D11RasterizerState>,
+    atlas: Com<ID3D11ShaderResourceView>,
+    sampler: Com<ID3D11SamplerState>,
 }
 impl Pipeline {
     fn new(device: &Com<ID3D11Device>) -> Result<Self, RenderError> {
@@ -140,6 +142,8 @@ impl Pipeline {
         let mut buffer = Com::empty();
         let mut blend = Com::empty();
         let mut raster = Com::empty();
+        let mut atlas_view = Com::empty();
+        let mut sampler = Com::empty();
         // SAFETY: valid device and shader blobs; fixed initialized descriptions and output slots.
         unsafe {
             let d = &*device.get();
@@ -180,6 +184,15 @@ impl Pipeline {
                     InputSlotClass: D3D11_INPUT_PER_VERTEX_DATA,
                     InstanceDataStepRate: 0,
                 },
+                D3D11_INPUT_ELEMENT_DESC {
+                    SemanticName: b"TEXCOORD\0".as_ptr().cast(),
+                    SemanticIndex: 0,
+                    Format: DXGI_FORMAT_R32G32_FLOAT,
+                    InputSlot: 0,
+                    AlignedByteOffset: 12,
+                    InputSlotClass: D3D11_INPUT_PER_VERTEX_DATA,
+                    InstanceDataStepRate: 0,
+                },
             ];
             hr(
                 "CreateInputLayout",
@@ -200,6 +213,41 @@ impl Pipeline {
                 StructureByteStride: 0,
             };
             hr("CreateBuffer", d.CreateBuffer(&desc, null(), buffer.out()))?;
+            // One immutable, single-mip texture per device. The SRV owns its resource.
+            let tex_desc = D3D11_TEXTURE2D_DESC {
+                Width: atlas::ATLAS_WIDTH as u32,
+                Height: atlas::ATLAS_HEIGHT as u32,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_IMMUTABLE,
+                BindFlags: D3D11_BIND_SHADER_RESOURCE,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let initial = D3D11_SUBRESOURCE_DATA {
+                pSysMem: atlas::ATLAS_RGBA.as_ptr().cast(),
+                SysMemPitch: (atlas::ATLAS_WIDTH * 4) as u32,
+                SysMemSlicePitch: atlas::ATLAS_BYTES as u32,
+            };
+            let mut tex = Com::<ID3D11Texture2D>::empty();
+            hr("Create atlas texture", d.CreateTexture2D(&tex_desc, &initial, tex.out()))?;
+            let tex = tex.checked("atlas texture")?;
+            hr("Create atlas SRV", d.CreateShaderResourceView(tex.get().cast(), null(), atlas_view.out()))?;
+            let sampler_desc = D3D11_SAMPLER_DESC {
+                Filter: D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT,
+                AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
+                AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+                AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
+                MipLODBias: 0.,
+                MaxAnisotropy: 1,
+                ComparisonFunc: D3D11_COMPARISON_NEVER,
+                BorderColor: [0.; 4],
+                MinLOD: 0.,
+                MaxLOD: 0.,
+            };
+            hr("Create atlas sampler", d.CreateSamplerState(&sampler_desc, sampler.out()))?;
             let target = D3D11_RENDER_TARGET_BLEND_DESC {
                 BlendEnable: TRUE,
                 SrcBlend: D3D11_BLEND_SRC_ALPHA,
@@ -240,6 +288,8 @@ impl Pipeline {
             buffer: buffer.checked("buffer")?,
             blend: blend.checked("blend")?,
             raster: raster.checked("raster")?,
+            atlas: atlas_view.checked("atlas SRV")?,
+            sampler: sampler.checked("atlas sampler")?,
         })
     }
 }
@@ -368,8 +418,11 @@ impl PreviewSurface {
         self.create_target()
     }
     pub fn draw(&mut self, frame: &AbiFrame) -> Result<(), RenderError> {
+        self.draw_with_uv(frame, None)
+    }
+    pub fn draw_with_uv(&mut self, frame: &AbiFrame, uvs: Option<&[UvRect]>) -> Result<(), RenderError> {
         self.mesh
-            .build(frame, self.width, self.height)
+            .build_with_uv(frame, self.width, self.height, uvs)
             .map_err(RenderError::Mesh)?;
         let target = self
             .target
@@ -409,6 +462,8 @@ impl PreviewSurface {
                 c.IASetVertexBuffers(0, 1, &p.buffer.get(), &stride, &offset);
                 c.VSSetShader(p.vertex.get(), null(), 0);
                 c.PSSetShader(p.pixel.get(), null(), 0);
+                c.PSSetShaderResources(0, 1, &p.atlas.get());
+                c.PSSetSamplers(0, 1, &p.sampler.get());
                 c.OMSetBlendState(p.blend.get(), &[0.0; 4], u32::MAX);
                 c.Draw(self.mesh.vertices().len() as u32, 0);
             }

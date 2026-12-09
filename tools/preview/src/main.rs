@@ -1,8 +1,33 @@
 #![forbid(unsafe_code)]
 use mstya_core::{Snapshot, StateStore, Transition, Vital, Vitals};
-use mstya_render_api::DrawList;
+use mstya_render_api::{atlas, Color, DrawList, Quad, UvRect};
 use mstya_widgets::{build_frame, Theme};
 use std::{fmt::Write as _, path::PathBuf};
+// CPU-only nearest-neighbor approximation of the same atlas. A single SVG
+// opacity group applies straight alpha once; geometry is identical to DX11.
+fn textured_rect(svg: &mut String, q: &Quad) -> std::fmt::Result {
+    let r = q.rect;
+    let Color(red, green, blue, alpha) = q.color;
+    let columns = 64;
+    let rows = 16;
+    write!(svg, r#"<g shape-rendering="crispEdges" opacity="{}">"#, alpha as f32 / 255.)?;
+    for y in 0..rows {
+        for x in 0..columns {
+            let uv = q.uv.at((x as f32 + 0.5) / columns as f32, (y as f32 + 0.5) / rows as f32);
+            let tx = ((uv[0] * atlas::ATLAS_WIDTH as f32) as usize).min(atlas::ATLAS_WIDTH - 1);
+            let ty = ((uv[1] * atlas::ATLAS_HEIGHT as f32) as usize).min(atlas::ATLAS_HEIGHT - 1);
+            let value = atlas::ATLAS_RGBA[(ty * atlas::ATLAS_WIDTH + tx) * 4] as u16;
+            let tint = |c: u8| (c as u16 * value + 127) / 255;
+            write!(svg, r##"<rect x="{}" y="{}" width="{}" height="{}" fill="#{:02x}{:02x}{:02x}"/>"##,
+                r.x + r.w * x as f32 / columns as f32,
+                r.y + r.h * y as f32 / rows as f32,
+                r.w / columns as f32, r.h / rows as f32,
+                tint(red), tint(green), tint(blue))?;
+        }
+    }
+    svg.push_str("</g>");
+    Ok(())
+}
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
     let output = PathBuf::from(args.next().unwrap_or_else(|| "preview".into()));
@@ -61,6 +86,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             r##"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}"><rect width="100%" height="100%" fill="#252d30"/><text x="20" y="32" font-family="sans-serif" font-size="18" fill="#d5d5cd">MSTYA UI / {name}</text>"##
         );
         for q in draws.quads() {
+            if q.uv != UvRect::default() {
+                textured_rect(&mut svg, q)?;
+                continue;
+            }
             let r = q.rect;
             let mstya_render_api::Color(red, green, blue, a) = q.color;
             write!(

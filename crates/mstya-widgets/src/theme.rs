@@ -13,6 +13,8 @@ pub struct Theme {
     pub fill: [Color; 3],
     pub layout: VitalsLayout,
     pub inset_ratio: f32,
+    /// Opt-in built-in atlas; old theme files remain solid.
+    pub textured: bool,
 }
 impl Default for Theme {
     fn default() -> Self {
@@ -26,6 +28,7 @@ impl Default for Theme {
             ],
             layout: VitalsLayout::default(),
             inset_ratio: 0.15,
+            textured: false,
         }
     }
 }
@@ -113,6 +116,7 @@ impl Theme {
                 "offset_x" => 10,
                 "offset_y" => 11,
                 "inset_ratio" => 12,
+                "texture" => 13,
                 _ => return Err(err(n, "unknown key")),
             };
             let mask = 1u16 << index;
@@ -136,6 +140,11 @@ impl Theme {
                 10 => theme.layout.offset_x = number(value, -1000., 1000.).ok_or_else(invalid)?,
                 11 => theme.layout.offset_y = number(value, -1000., 1000.).ok_or_else(invalid)?,
                 12 => theme.inset_ratio = number(value, 0.02, 0.45).ok_or_else(invalid)?,
+                13 => theme.textured = match value {
+                    "none" => false,
+                    "nordic" => true,
+                    _ => return Err(invalid()),
+                },
                 _ => unreachable!(),
             }
         }
@@ -174,6 +183,15 @@ mod tests {
         assert_eq!(t.fill[0], Theme::default().fill[0]);
         assert_eq!(t.layout.anchor, Anchor::TopRight);
         assert_eq!(t.layout.width, 400.);
+    }
+    #[test]
+    fn texture_opt_in_and_validation() {
+        assert!(!Theme::parse(b"version=1").unwrap().textured);
+        assert!(!Theme::parse(b"version=1\ntexture=none").unwrap().textured);
+        assert!(Theme::parse(b"version=1\ntexture=nordic").unwrap().textured);
+        assert!(Theme::parse(include_bytes!("../../../assets/themes/nordic-soul-textured.theme")).unwrap().textured);
+        assert_eq!(Theme::parse(b"version=1\ntexture=external").unwrap_err().line, 2);
+        assert_eq!(Theme::parse(b"version=1\ntexture=none\ntexture=nordic").unwrap_err().line, 3);
     }
     #[test]
     fn rejects_bad_config() {

@@ -82,6 +82,10 @@ int main() {
         require(mstya::present::stats().draws==8,"loading stops draw");
         require(mstya_transition(MSTYA_ABI_VERSION,MSTYA_LOAD_SUCCEEDED,&gen)==MSTYA_OK,"postload");
         publish(gen,1,true);
+        // Change only theme data, without re-installing the hook or recreating the renderer.
+        constexpr char textured[] = "version=1\ntexture=nordic\n";
+        std::uint32_t line = 0;
+        require(mstya_set_theme(MSTYA_ABI_VERSION,reinterpret_cast<const std::uint8_t*>(textured),sizeof(textured)-1,&line)==MSTYA_OK,"switch to textured theme");
         context.p->ClearState(); // private QA context only
         require(SUCCEEDED(swap.p->ResizeBuffers(0,800,600,DXGI_FORMAT_UNKNOWN,0)),"resize (no retained backbuffer)");
         require(SUCCEEDED(swap.p->Present(0,0)),"Present after resize");
@@ -92,6 +96,8 @@ int main() {
         // Exercise actual renderer cache migration on a fresh game snapshot.
         present_on_worker(swap.p);
         require(mstya::present::stats().draws==10,"draw on migrated thread");
+        constexpr char solid[] = "version=1\ntexture=none\n";
+        require(mstya_set_theme(MSTYA_ABI_VERSION,reinterpret_cast<const std::uint8_t*>(solid),sizeof(solid)-1,&line)==MSTYA_OK,"switch back to solid theme");
         require(SUCCEEDED(swap.p->Present(0,0)),"return to original thread");
         require(mstya::present::stats().draws==11,"draw after thread returns");
         require(mstya::present::stats().thread_switches>=4,"thread handoffs observed");
@@ -99,5 +105,5 @@ int main() {
         require(mstya::present::stats().errors==0,"no errors");
     }
     DestroyWindow(window); UnregisterClassW(wc.lpszClassName,wc.hInstance);
-    std::cout << "MSTYA Present QA PASS: real D3D11 hook, shared Rust ABI, visibility, death/load, resize, test flag, thread migration\n";
+    std::cout << "MSTYA Present QA PASS: real D3D11 hook, shared Rust ABI, visibility, death/load, resize, test flag, theme switches, thread migration\n";
 }

@@ -78,6 +78,8 @@ struct HostState {
     depth: Com<ID3D11DepthStencilView>,
     depth_state: Com<ID3D11DepthStencilState>,
     srv: Com<ID3D11ShaderResourceView>,
+    srv0: Com<ID3D11ShaderResourceView>,
+    sampler0: Com<ID3D11SamplerState>,
     stride: u32,
     offset: u32,
     topology: D3D_PRIMITIVE_TOPOLOGY,
@@ -102,6 +104,8 @@ impl HostState {
             depth: Com::empty(),
             depth_state: Com::empty(),
             srv: Com::empty(),
+            srv0: Com::empty(),
+            sampler0: Com::empty(),
             stride: 0,
             offset: 0,
             topology: D3D_PRIMITIVE_TOPOLOGY_UNDEFINED,
@@ -125,6 +129,8 @@ impl HostState {
             c.VSGetShader(s.vs.out(), null_mut(), null_mut());
             c.PSGetShader(s.ps.out(), null_mut(), null_mut());
             c.PSGetShaderResources(3, 1, s.srv.out());
+            c.PSGetShaderResources(0, 1, s.srv0.out());
+            c.PSGetSamplers(0, 1, s.sampler0.out());
             c.RSGetState(s.raster.out());
             c.RSGetViewports(&mut s.vp_count, viewports.as_mut_ptr());
             c.RSGetScissorRects(&mut s.scissor_count, scissors.as_mut_ptr());
@@ -153,7 +159,9 @@ impl HostState {
             target,
             depth,
             depth_state,
-            srv
+            srv,
+            srv0,
+            sampler0
         );
         same!(
             stride,
@@ -177,7 +185,8 @@ fn verify_pixels(
     staging: &Com<ID3D11Texture2D>,
     width: u32,
     height: u32,
-    painted: bool,
+    first: Option<[u8; 4]>,
+    second: Option<[u8; 4]>,
 ) -> Result<(), RenderError> {
     let mut mapped: D3D11_MAPPED_SUBRESOURCE = unsafe { zeroed() };
     // SAFETY: resources have identical extent/format, staging is CPU-readable.
@@ -201,10 +210,13 @@ fn verify_pixels(
                         .cast::<u8>()
                         .add(y as usize * mapped.RowPitch as usize + x as usize * 4);
                     let actual = [*ptr, *ptr.add(1), *ptr.add(2), *ptr.add(3)];
-                    let expected: [u8; 4] = if painted && x >= 8 && x < 24 && y >= 8 && y < 24 {
-                        [128, 0, 127, 255] // half-alpha red over opaque blue
+                    let blue = [0, 0, 255, 255];
+                    let expected = if (8..24).contains(&y) && (8..24).contains(&x) {
+                        first.unwrap_or(blue)
+                    } else if (8..24).contains(&y) && (32..48).contains(&x) {
+                        second.unwrap_or(blue)
                     } else {
-                        [0, 0, 255, 255]
+                        blue
                     };
                     if actual.iter().zip(expected).any(|(a, b)| a.abs_diff(b) > 1) {
                         eprintln!("QA pixel ({x},{y}): got {actual:?}, expected {expected:?}");
@@ -250,6 +262,22 @@ pub fn run_overlay_self_test(warp: bool) -> Result<(), RenderError> {
     let device = device.checked("QA device")?;
     let context = context.checked("QA context")?;
     let host = Pipeline::new(&device)?;
+    // Use a DIFFERENT sampler description: identical D3D11 state objects may be deduplicated.
+    let mut sentinel_sampler = Com::<ID3D11SamplerState>::empty();
+    let sampler_desc = D3D11_SAMPLER_DESC {
+        Filter: D3D11_FILTER_MIN_MAG_MIP_POINT,
+        AddressU: D3D11_TEXTURE_ADDRESS_WRAP,
+        AddressV: D3D11_TEXTURE_ADDRESS_WRAP,
+        AddressW: D3D11_TEXTURE_ADDRESS_WRAP,
+        MipLODBias: 0.,
+        MaxAnisotropy: 1,
+        ComparisonFunc: D3D11_COMPARISON_NEVER,
+        BorderColor: [0.; 4],
+        MinLOD: 0.,
+        MaxLOD: 0.,
+    };
+    unsafe { hr("QA sentinel sampler", (*device.get()).CreateSamplerState(&sampler_desc, sentinel_sampler.out()))?; }
+    let sentinel_sampler = sentinel_sampler.checked("QA sentinel sampler")?;
     let mut overlay = unsafe { OverlayRenderer::new(device.get())? };
     let host_texture = texture(&device, false, WIDTH, HEIGHT)?;
     let host_target = rtv(&device, &host_texture)?;
@@ -288,6 +316,8 @@ pub fn run_overlay_self_test(warp: bool) -> Result<(), RenderError> {
             c.ClearRenderTargetView(target.get(), &[0., 0., 1., 1.]);
             c.OMSetRenderTargets(1, &host_target.get(), null_mut());
             c.PSSetShaderResources(3, 1, &srv.get());
+            c.PSSetShaderResources(0, 1, &host.atlas.get());
+            c.PSSetSamplers(0, 1, &sentinel_sampler.get());
             c.IASetInputLayout(host.layout.get());
             c.IASetVertexBuffers(0, 1, &host.buffer.get(), &24, &12);
             c.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_LINELIST);
@@ -319,7 +349,9 @@ pub fn run_overlay_self_test(warp: bool) -> Result<(), RenderError> {
         }
         let before = HostState::capture(&context);
         ensure(
-            before.srv.get() == srv.get() && before.target.get() == host_target.get(),
+            before.srv.get() == srv.get() && before.target.get() == host_target.get()
+                && before.srv0.get() == host.atlas.get()
+                && before.sampler0.get() == sentinel_sampler.get(),
             "QA sentinel setup failed",
         )?;
         ensure(
@@ -327,7 +359,7 @@ pub fn run_overlay_self_test(warp: bool) -> Result<(), RenderError> {
             "QA empty draw executed",
         )?;
         before.compare(&HostState::capture(&context))?;
-        verify_pixels(&context, &tex, &staging, w, h, false)?;
+        verify_pixels(&context, &tex, &staging, w, h, None, None)?;
         ensure(
             unsafe { overlay.draw(context.get(), target.get(), w, h, &invalid) }.is_err(),
             "QA invalid geometry accepted",
@@ -338,12 +370,29 @@ pub fn run_overlay_self_test(warp: bool) -> Result<(), RenderError> {
             "QA overlay did not draw",
         )?;
         before.compare(&HostState::capture(&context))?;
-        verify_pixels(&context, &tex, &staging, w, h, true)?;
+        verify_pixels(&context, &tex, &staging, w, h, Some([128, 0, 127, 255]), None)?;
+        // Mix solid and textured quads in one submission. Sample a non-white texel
+        // at its exact center; opaque red overwrites the first rectangle.
+        let mut mixed = AbiFrame::default();
+        mixed.count = 2;
+        mixed.quads[0] = frame.quads[0];
+        mixed.quads[0].rgba[3] = 255;
+        mixed.quads[1] = AbiQuad { x: 32., rgba: [0, 255, 0, 128], ..frame.quads[0] };
+        let u = 20.5 / atlas::ATLAS_WIDTH as f32;
+        let v = 31.5 / atlas::ATLAS_HEIGHT as f32;
+        let uv = UvRect { u0: u, v0: v, u1: u, v1: v };
+        let expected = atlas::ATLAS_RGBA[(31 * atlas::ATLAS_WIDTH + 20) * 4];
+        ensure(expected == 105, "QA expected non-white metal texel")?;
+        ensure(unsafe { overlay.draw_with_uv(context.get(), target.get(), w, h, &mixed, Some(&[uv])) }.is_err(), "QA mismatched UV count accepted")?;
+        before.compare(&HostState::capture(&context))?;
+        ensure(unsafe { overlay.draw_with_uv(context.get(), target.get(), w, h, &mixed, Some(&[uv, UvRect::default()]))? }, "QA mixed draw missing")?;
+        before.compare(&HostState::capture(&context))?;
+        verify_pixels(&context, &tex, &staging, w, h, Some([expected, 0, 0, 255]), Some([0, 128, 127, 255]))?;
         // Clear only the private QA host. The production overlay never does so.
         unsafe {
             (*context.get()).ClearState();
         }
     }
-    println!("MSTYA overlay QA PASS: 64 target recreations, 192 submissions (64 drawn), host state and pixel readback verified");
+    println!("MSTYA overlay QA PASS: 64 target recreations, 320 calls (128 drawn), solid/mixed pixel readback and host SRV/sampler/state verified");
     Ok(())
 }

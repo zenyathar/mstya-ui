@@ -302,7 +302,7 @@ SKSEPluginLoad(const SKSE::LoadInterface* skse)
     if (!skse || skse->IsEditor() || skse->RuntimeVersion() != SKSE::RUNTIME_SSE_1_7_104)
         return false;
     SKSE::Init(skse, {.log = true, .logLevel = spdlog::level::debug, .logName = "MSTYAUI"});
-    SKSE::log::info("MSTYA UI 0.0.5-alpha.1 + hotfix.1 Nordic Soul / Theme Hot Reload");
+    SKSE::log::info("MSTYA UI 0.0.5-alpha.2 Nordic Soul / Built-in Atlas");
     if (mstya_abi_version() != MSTYA_ABI_VERSION) {
         SKSE::log::error("Rust ABI mismatch");
         return false;

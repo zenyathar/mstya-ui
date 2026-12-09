@@ -2,6 +2,7 @@
 //! Process-lifetime C ABI. Foreign pointers are borrowed for one call only.
 use mstya_core::{Reject, Snapshot, StateStore, Transition, TransitionError, Vital, Vitals};
 use mstya_render_api::{DrawList, Quad};
+pub use mstya_render_api::{atlas, UvRect};
 pub use mstya_widgets::MAX_THEME_BYTES;
 use mstya_widgets::{build_frame, FrameError, Theme};
 use std::mem::{align_of, size_of};
@@ -72,6 +73,27 @@ impl Default for AbiFrame {
             quads: [AbiQuad::default(); MAX_QUADS],
         }
     }
+}
+
+/// Rust-only packet. Geometry, UVs and freshness token share one bridge lock.
+/// The C ABI remains v1: its diagnostic frame intentionally has no UVs.
+pub struct RenderFrame {
+    frame: AbiFrame,
+    uvs: [UvRect; MAX_QUADS],
+}
+impl RenderFrame {
+    pub fn frame(&self) -> &AbiFrame { &self.frame }
+    pub fn uvs(&self) -> &[UvRect] { &self.uvs[..self.frame.count as usize] }
+}
+
+/// Nonblocking acquisition for the in-process Rust renderer.
+pub fn get_render_frame(width: u32, height: u32) -> Result<RenderFrame, u32> {
+    let mut b = match bridge().try_lock() {
+        Ok(b) => b,
+        Err(TryLockError::WouldBlock) => return Err(BUSY),
+        Err(TryLockError::Poisoned(_)) => return Err(INTERNAL),
+    };
+    b.render_frame(width, height)
 }
 
 // Freeze the ABI on supported 64-bit targets. No Rust bool/enum/Vec crosses it.
@@ -169,6 +191,14 @@ impl Bridge {
         self.revision = next;
         self.draw.clear();
         Ok(())
+    }
+    fn render_frame(&mut self, width: u32, height: u32) -> Result<RenderFrame, u32> {
+        let frame = self.frame(width, height)?;
+        let mut uvs = [UvRect::default(); MAX_QUADS];
+        for (uv, q) in uvs.iter_mut().zip(self.draw.quads()) {
+            *uv = q.uv;
+        }
+        Ok(RenderFrame { frame, uvs })
     }
     fn frame(&mut self, width: u32, height: u32) -> Result<AbiFrame, u32> {
         build_frame(&self.store, width, height, &self.theme, &mut self.draw).map_err(
@@ -424,6 +454,25 @@ mod tests {
         assert_eq!(Snapshot::try_from(invalid_flags), Err(BAD_VALUE));
     }
     #[test]
+    fn texture_and_geometry_share_revision() {
+        let mut b = Bridge::new();
+        let g = b.transition(Transition::NewGame).unwrap();
+        b.publish(sample(g, 1).try_into().unwrap()).unwrap();
+        let before = b.render_frame(1920, 1080).unwrap();
+        b.set_theme(Theme::parse(b"version=1\ntexture=nordic").unwrap()).unwrap();
+        let after = b.render_frame(1920, 1080).unwrap();
+        assert_eq!(before.frame().generation, after.frame().generation);
+        assert_eq!(before.frame().revision + 1, after.frame().revision);
+        assert_eq!(before.frame().quads, after.frame().quads);
+        assert_eq!(after.uvs().len(), 9);
+        assert_ne!(before.uvs(), after.uvs());
+        assert_eq!(after.uvs()[0], atlas::AtlasRegion::Metal.uv());
+        b.set_theme(Theme::parse(b"version=1\ntexture=none").unwrap()).unwrap();
+        assert_eq!(b.render_frame(1920, 1080).unwrap().uvs(), before.uvs());
+        b.transition(Transition::BeginLoad).unwrap();
+        assert!(b.render_frame(1920, 1080).unwrap().uvs().is_empty());
+    }
+    #[test]
     fn exported_abi_lifecycle_and_contention() {
         let abi = mstya_abi_version();
         let mut g = 0;
@@ -477,8 +526,16 @@ mod tests {
             assert_eq!(f.quads[0].width, 400.);
             assert_eq!(f.quads[2].rgba, [1, 2, 3, 128]);
             let token = (f.generation, f.revision);
+            let bad_texture = b"version=1\ntexture=missing";
+            assert_eq!(mstya_set_theme(abi, bad_texture.as_ptr(), bad_texture.len() as u32, &mut line), BAD_VALUE);
+            assert_eq!(line, 2);
+            assert_eq!(mstya_frame_is_current(abi, token.0, token.1), OK);
+            let packet = get_render_frame(1920, 1080).unwrap();
+            assert_eq!(packet.frame().revision, token.1);
+            assert!(packet.uvs().iter().all(|uv| *uv == UvRect::default()));
             // Deliberately hold the producer mutex: render must skip, not block.
             let guard = bridge().lock().unwrap();
+            assert_eq!(get_render_frame(1920, 1080).err(), Some(BUSY));
             assert_eq!(mstya_get_frame(abi, 1920, 1080, &mut f, fsz), BUSY);
             assert_eq!(f.count, 0);
             assert_eq!(mstya_frame_is_current(abi, token.0, token.1), BUSY);

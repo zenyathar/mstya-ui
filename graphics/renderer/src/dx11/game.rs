@@ -1,7 +1,7 @@
 //! Game-facing ABI. No Skyrim types, no owned swap chain or backbuffer.
 use super::*;
 use std::{panic::{catch_unwind, AssertUnwindSafe}, sync::{Mutex, TryLockError, atomic::{AtomicI32, Ordering}}};
-use mstya_ffi::{ABI_VERSION, OK, BUSY, STALE, mstya_get_frame, mstya_frame_is_current};
+use mstya_ffi::{ABI_VERSION, OK, BUSY, STALE, get_render_frame, mstya_frame_is_current};
 
 // Only this game cache may move between Present threads, never generic Com<T>.
 // D3D11 device/children are free-threaded on a non-SINGLETHREADED device;
@@ -44,10 +44,12 @@ fn render(swap: *mut IDXGISwapChain, visible: unsafe extern "C" fn() -> u32) -> 
         DXGI_FORMAT_R8G8B8A8_UNORM_SRGB | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB)
         || desc.SampleDesc.Count != 1 || desc.ArraySize != 1 || desc.Width == 0 || desc.Height == 0
         || desc.Width > 16384 || desc.Height > 16384 { return Err(RenderError::InvalidSize); }
-    let mut frame = AbiFrame::default();
-    let status = unsafe { mstya_get_frame(ABI_VERSION, desc.Width, desc.Height, &mut frame, size_of::<AbiFrame>() as u32) };
-    if status == BUSY || status == STALE { return Ok(2); }
-    if status != OK { return Err(RenderError::HResult("get frame", status as i32)); }
+    let packet = match get_render_frame(desc.Width, desc.Height) {
+        Ok(packet) => packet,
+        Err(BUSY | STALE) => return Ok(2),
+        Err(status) => return Err(RenderError::HResult("get render frame", status as i32)),
+    };
+    let frame = packet.frame();
     if frame.count == 0 { return Ok(0); }
 
     let mut context = Com::<ID3D11DeviceContext>::empty();
@@ -65,7 +67,7 @@ fn render(swap: *mut IDXGISwapChain, visible: unsafe extern "C" fn() -> u32) -> 
         return Ok(2);
     }
     // Advisory visibility/revision check immediately before submission.
-    let drawn = unsafe { cache.as_mut().expect("renderer initialized").0.draw(context.get(), target.get(), desc.Width, desc.Height, &frame)? };
+    let drawn = unsafe { cache.as_mut().expect("renderer initialized").0.draw_with_uv(context.get(), target.get(), desc.Width, desc.Height, frame, Some(packet.uvs()))? };
     Ok(if drawn { 1 } else { 0 })
 }
 

@@ -65,8 +65,24 @@ impl OverlayRenderer {
         height: u32,
         frame: &AbiFrame,
     ) -> Result<bool, RenderError> {
+        // SAFETY: identical requirements to draw_with_uv; None selects white texels.
+        unsafe { self.draw_with_uv(immediate, target, width, height, frame, None) }
+    }
+
+    /// Same as draw, with one validated UV rectangle per quad (None = solid).
+    /// # Safety
+    /// All of draw's device, thread, synchronization and lifetime requirements apply.
+    pub unsafe fn draw_with_uv(
+        &mut self,
+        immediate: *mut ID3D11DeviceContext,
+        target: *mut ID3D11RenderTargetView,
+        width: u32,
+        height: u32,
+        frame: &AbiFrame,
+        uvs: Option<&[UvRect]>,
+    ) -> Result<bool, RenderError> {
         self.mesh
-            .build(frame, width, height)
+            .build_with_uv(frame, width, height, uvs)
             .map_err(RenderError::Mesh)?;
         if self.mesh.vertices().is_empty() {
             return Ok(false);
@@ -136,6 +152,8 @@ impl OverlayRenderer {
             c.IASetVertexBuffers(0, 1, &p.buffer.get(), &stride, &offset);
             c.VSSetShader(p.vertex.get(), null(), 0);
             c.PSSetShader(p.pixel.get(), null(), 0);
+            c.PSSetShaderResources(0, 1, &p.atlas.get());
+            c.PSSetSamplers(0, 1, &p.sampler.get());
             c.OMSetBlendState(p.blend.get(), &[0.; 4], u32::MAX);
             c.Draw(self.mesh.vertices().len() as u32, 0);
             hr(

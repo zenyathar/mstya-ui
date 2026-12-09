@@ -190,7 +190,6 @@ mod app {
             ShowWindow(window.0, SW_SHOW);
         }
         let mut active = 0;
-        let mut frame = AbiFrame::default();
         println!("MSTYA DX11 preview: 1 exploration | 2 sprint | 3 combat | 4 death | 5 load | 6 reload | Esc exit");
         'running: loop {
             let mut msg: MSG = unsafe { zeroed() };
@@ -221,29 +220,17 @@ mod app {
                 continue;
             }
             surface.resize(w, h)?;
-            let s = unsafe {
-                ffi::mstya_get_frame(
-                    ffi::ABI_VERSION,
-                    w,
-                    h,
-                    &mut frame,
-                    size_of::<AbiFrame>() as u32,
-                )
-            };
-            match s {
-                ffi::OK => {
-                    match ffi::mstya_frame_is_current(
-                        ffi::ABI_VERSION,
-                        frame.generation,
-                        frame.revision,
-                    ) {
-                        ffi::OK => surface.draw(&frame)?,
+            match ffi::get_render_frame(w, h) {
+                Ok(packet) => {
+                    let frame = packet.frame();
+                    match ffi::mstya_frame_is_current(ffi::ABI_VERSION, frame.generation, frame.revision) {
+                        ffi::OK => surface.draw_with_uv(frame, Some(packet.uvs()))?,
                         ffi::STALE | ffi::BUSY => surface.draw(&AbiFrame::default())?,
                         s => status("freshness", s)?,
                     }
                 }
-                ffi::BUSY => surface.draw(&AbiFrame::default())?,
-                s => status("get_frame", s)?,
+                Err(ffi::BUSY | ffi::STALE) => surface.draw(&AbiFrame::default())?,
+                Err(s) => status("get_render_frame", s)?,
             }
             // Avoid a hot spin if an implementation returns immediately from Present.
             std::thread::sleep(Duration::from_millis(2));

@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 //! Backend-independent, bounded draw commands in viewport pixels.
+pub mod atlas;
+pub use atlas::{AtlasRegion, UvRect};
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Rect {
     pub x: f32,
@@ -22,6 +25,7 @@ pub struct Color(pub u8, pub u8, pub u8, pub u8);
 pub struct Quad {
     pub rect: Rect,
     pub color: Color,
+    pub uv: UvRect,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DrawError {
@@ -51,7 +55,7 @@ impl DrawList {
         &self.quads
     }
     pub fn push(&mut self, q: Quad) -> Result<(), DrawError> {
-        if !q.rect.valid() {
+        if !q.rect.valid() || !q.uv.valid() {
             return Err(DrawError::InvalidGeometry);
         }
         if self.quads.len() >= Self::LIMIT {
@@ -75,7 +79,10 @@ mod tests {
                 h: 1.,
             },
             color: Color(0, 0, 0, 255),
+            uv: UvRect::default(),
         };
+        assert_eq!(d.push(Quad { uv: UvRect { u0: f32::NAN, ..q.uv }, ..q }), Err(DrawError::InvalidGeometry));
+        assert!(d.quads().is_empty());
         for _ in 0..DrawList::LIMIT {
             d.push(q).unwrap();
         }
