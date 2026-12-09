@@ -8,8 +8,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let output = PathBuf::from(args.next().unwrap_or_else(|| "preview".into()));
     let w: u32 = args.next().unwrap_or_else(|| "1280".into()).parse()?;
     let h: u32 = args.next().unwrap_or_else(|| "720".into()).parse()?;
+    let theme = match args.next() {
+        Some(path) => Theme::load(std::path::Path::new(&path))?,
+        None => Theme::default(),
+    };
     if args.next().is_some() {
-        return Err("usage: mstya-preview [output-dir] [width] [height]".into());
+        return Err("usage: mstya-preview [output-dir] [width] [height] [theme-file]".into());
     }
     std::fs::create_dir_all(&output)?;
     let mut s = StateStore::new();
@@ -52,8 +56,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             })
             .map_err(|e| format!("snapshot: {e:?}"))?;
         }
-        build_frame(&s, w, h, &Theme::default(), &mut draws)
-            .map_err(|e| format!("frame: {e:?}"))?;
+        build_frame(&s, w, h, &theme, &mut draws).map_err(|e| format!("frame: {e:?}"))?;
         let mut svg = format!(
             r##"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}"><rect width="100%" height="100%" fill="#252d30"/><text x="20" y="32" font-family="sans-serif" font-size="18" fill="#d5d5cd">MSTYA UI / {name}</text>"##
         );

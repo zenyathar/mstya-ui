@@ -125,7 +125,28 @@ mod app {
         ))
     }
     pub fn run() -> Result<()> {
-        let warp = std::env::args().skip(1).any(|s| s == "--warp");
+        use std::io::Read;
+        let mut warp = false;
+        let mut theme_path = None;
+        let mut args = std::env::args_os().skip(1);
+        while let Some(arg) = args.next() {
+            if arg == "--warp" {
+                warp = true;
+            } else if arg == "--theme" && theme_path.is_none() {
+                theme_path = Some(args.next().ok_or("--theme requires a file")?);
+            } else {
+                return Err("usage: mstya-dx11-preview [--warp] [--theme FILE]".into());
+            }
+        }
+        if let Some(path) = theme_path {
+            let mut data = Vec::new();
+            std::fs::File::open(path)?.take((ffi::MAX_THEME_BYTES + 1) as u64).read_to_end(&mut data)?;
+            let mut line = 0;
+            let rc = unsafe { ffi::mstya_set_theme(ffi::ABI_VERSION, data.as_ptr(), data.len() as u32, &mut line) };
+            if rc != ffi::OK {
+                return Err(format!("theme rejected: status={rc} line={line}").into());
+            }
+        }
         // SAFETY: all window/graphics operations occur on this one thread;
         // Window outlives PreviewSurface (reverse local drop order).
         let window = unsafe {

@@ -3,6 +3,7 @@
 #include "session.hpp"
 #include "present.hpp"
 #include "freshness.hpp"
+#include "theme_watch.hpp"
 #include <chrono>
 #include <filesystem>
 #include <atomic>
@@ -19,6 +20,35 @@ Session session;
 mstya::Freshness freshness;
 bool experimental_present = false; // set once before listener registration
 std::atomic<std::uint64_t> last_log{0};
+// Separate from the session gate; no file IO or parsing inside Present.
+std::mutex theme_gate;
+mstya::ThemeWatch theme_watch;
+void poll_theme(std::uint64_t now) {
+    constexpr auto path = "Data/SKSE/Plugins/MSTYAUI.theme";
+    try {
+        std::unique_lock lock(theme_gate, std::try_to_lock);
+        if (!lock || !theme_watch.due(now)) return;
+        auto change = theme_watch.poll(now, mstya::read_theme_file(path, MSTYA_MAX_THEME_BYTES));
+        if (!change) return;
+        using Kind = mstya::ThemeFile::Kind;
+        if (change->kind != Kind::content) {
+            const char* reason = change->kind == Kind::missing ? "absent" :
+                change->kind == Kind::oversized ? "oversized" : "unreadable";
+            SKSE::log::info("Theme {}; keeping current appearance", reason);
+            return;
+        }
+        std::uint32_t line = 0;
+        const auto rc = mstya_set_theme(MSTYA_ABI_VERSION,
+            reinterpret_cast<const std::uint8_t*>(change->bytes.data()),
+            static_cast<std::uint32_t>(change->bytes.size()), &line);
+        if (rc == MSTYA_OK) SKSE::log::info("Theme applied: {} (live reload)", path);
+        else SKSE::log::warn("Theme rejected status={} line={}; keeping current appearance", rc, line);
+    } catch (const std::exception& e) {
+        SKSE::log::warn("Theme reload exception: {}; keeping current appearance", e.what());
+    } catch (...) {
+        SKSE::log::warn("Theme reload exception; keeping current appearance");
+    }
+}
 std::uint64_t clock_ms() noexcept {
     return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count());
@@ -144,6 +174,7 @@ void capture_task()
     }
     if (!ticket) return;
     try {
+        poll_theme(clock_ms());
         install_menu_sink();
         auto* ui = RE::UI::GetSingleton();
         // A successful load notification is not sufficient proof of readiness.
@@ -271,11 +302,12 @@ SKSEPluginLoad(const SKSE::LoadInterface* skse)
     if (!skse || skse->IsEditor() || skse->RuntimeVersion() != SKSE::RUNTIME_SSE_1_7_104)
         return false;
     SKSE::Init(skse, {.log = true, .logLevel = spdlog::level::debug, .logName = "MSTYAUI"});
-    SKSE::log::info("MSTYA UI 0.0.4-alpha.3 First Blood (reload-fix.1)");
+    SKSE::log::info("MSTYA UI 0.0.5-alpha.1 + hotfix.1 Nordic Soul / Theme Hot Reload");
     if (mstya_abi_version() != MSTYA_ABI_VERSION) {
         SKSE::log::error("Rust ABI mismatch");
         return false;
     }
+    poll_theme(clock_ms());
     std::error_code ec;
     experimental_present = std::filesystem::is_regular_file("Data/SKSE/Plugins/MSTYAUI.enable-present", ec);
     SKSE::log::info("Experimental Present hook: {} (file flag; restart to change)", experimental_present ? "ON" : "OFF");

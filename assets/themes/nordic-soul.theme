@@ -1,0 +1,14 @@
+# Nordic Soul / initial palette study (untextured).
+version=1
+outline=#A59B83F0
+background=#141719EA
+magicka=#426A92F5
+health=#9B4740F5
+stamina=#587A49F5
+anchor=bottom-center
+width=344
+height=16
+gap=7
+offset_x=0
+offset_y=-58
+inset_ratio=0.16

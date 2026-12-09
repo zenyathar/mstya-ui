@@ -49,6 +49,16 @@ int main() {
     invalid = sample(g, 2); invalid.flags |= 128;
     CHECK(publish(invalid) == MSTYA_BAD_VALUE);
     CHECK(mstya_frame_is_current(abi, f.generation, f.revision) == MSTYA_OK);
+    constexpr char theme[] = "version=1\nwidth=400\nanchor=top-left\noffset_y=20\nmagicka=#01020380";
+    constexpr char bad_theme[] = "version=1\nwidth=NaN";
+    uint32_t line = 0;
+    CHECK(mstya_set_theme(abi, reinterpret_cast<const uint8_t*>(bad_theme), sizeof(bad_theme)-1, &line) == MSTYA_BAD_VALUE);
+    CHECK(line == 2 && mstya_frame_is_current(abi, f.generation, f.revision) == MSTYA_OK);
+    CHECK(mstya_set_theme(abi, reinterpret_cast<const uint8_t*>(theme), sizeof(theme)-1, &line) == MSTYA_OK);
+    CHECK(line == 0 && mstya_frame_is_current(abi, f.generation, f.revision) == MSTYA_STALE);
+    CHECK(frame(f) == MSTYA_OK && f.count == 9);
+    CHECK(f.quads[0].x == 0 && f.quads[0].y == 20 && f.quads[0].width == 400);
+    CHECK(f.quads[2].rgba[0] == 1 && f.quads[2].rgba[3] == 128);
     const auto old = f.generation, revision = f.revision;
     transition(MSTYA_BEGIN_LOAD);
     CHECK(mstya_frame_is_current(abi, old, revision) == MSTYA_STALE);
@@ -59,6 +69,7 @@ int main() {
     CHECK(publish(sample(old, 2)) == MSTYA_WRONG_GENERATION);
     CHECK(publish(sample(g, 1)) == MSTYA_OK);
     CHECK(frame(f) == MSTYA_OK && f.count == 9);
+    CHECK(f.quads[0].width == 400); // theme is process-wide, not save-specific
     CHECK(mstya_get_frame(abi, 0, 1080, &f, sizeof(f)) == MSTYA_BAD_VALUE);
     CHECK(f.count == 0);
     s = sample(g, 2); s.flags = 0;

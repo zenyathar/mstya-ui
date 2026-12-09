@@ -2,6 +2,7 @@
 //! Process-lifetime C ABI. Foreign pointers are borrowed for one call only.
 use mstya_core::{Reject, Snapshot, StateStore, Transition, TransitionError, Vital, Vitals};
 use mstya_render_api::{DrawList, Quad};
+pub use mstya_widgets::MAX_THEME_BYTES;
 use mstya_widgets::{build_frame, FrameError, Theme};
 use std::mem::{align_of, size_of};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -126,6 +127,7 @@ struct Bridge {
     store: StateStore,
     revision: u64,
     draw: DrawList,
+    theme: Theme,
 }
 
 impl Bridge {
@@ -134,6 +136,7 @@ impl Bridge {
             store: StateStore::new(),
             revision: 0,
             draw: DrawList::new(),
+            theme: Theme::default(),
         }
     }
     fn transition(&mut self, event: Transition) -> Result<u64, u32> {
@@ -157,18 +160,23 @@ impl Bridge {
         self.revision = next;
         Ok(())
     }
+    fn set_theme(&mut self, theme: Theme) -> Result<(), u32> {
+        if !theme.valid() {
+            return Err(BAD_VALUE);
+        }
+        let next = self.revision.checked_add(1).ok_or(EXHAUSTED)?;
+        self.theme = theme;
+        self.revision = next;
+        self.draw.clear();
+        Ok(())
+    }
     fn frame(&mut self, width: u32, height: u32) -> Result<AbiFrame, u32> {
-        build_frame(
-            &self.store,
-            width,
-            height,
-            &Theme::default(),
-            &mut self.draw,
-        )
-        .map_err(|e| match e {
-            FrameError::InvalidViewport => BAD_VALUE,
-            FrameError::Draw(_) => INTERNAL,
-        })?;
+        build_frame(&self.store, width, height, &self.theme, &mut self.draw).map_err(
+            |e| match e {
+                FrameError::InvalidViewport | FrameError::InvalidTheme => BAD_VALUE,
+                FrameError::Draw(_) => INTERNAL,
+            },
+        )?;
         let mut frame = AbiFrame {
             generation: self.store.generation(),
             revision: self.revision,
@@ -210,6 +218,52 @@ fn event_from_raw(event: u32) -> Result<Transition, u32> {
 #[no_mangle]
 pub extern "C" fn mstya_abi_version() -> u32 {
     ABI_VERSION
+}
+
+/// Parse an owned theme value before locking. Invalid input changes nothing.
+/// Call at startup or from a non-Present task. A successful change invalidates frames.
+/// # Safety
+/// `data` references `bytes` readable, stable bytes; `error_line` references
+/// writable aligned u32 storage disjoint from data. No pointer is retained.
+#[no_mangle]
+pub unsafe extern "C" fn mstya_set_theme(
+    abi: u32,
+    data: *const u8,
+    bytes: u32,
+    error_line: *mut u32,
+) -> u32 {
+    if abi != ABI_VERSION {
+        return BAD_ABI;
+    }
+    if !pointer_ok(error_line) {
+        return BAD_POINTER;
+    }
+    unsafe {
+        error_line.write(0);
+    }
+    if bytes == 0 || bytes as usize > MAX_THEME_BYTES {
+        return BAD_SIZE;
+    }
+    if data.is_null() {
+        return BAD_POINTER;
+    }
+    boundary(|| {
+        let input = unsafe { std::slice::from_raw_parts(data, bytes as usize) };
+        let theme = match Theme::parse(input) {
+            Ok(theme) => theme,
+            Err(e) => {
+                unsafe {
+                    error_line.write(e.line);
+                }
+                return BAD_VALUE;
+            }
+        };
+        let mut b = match bridge().lock() {
+            Ok(b) => b,
+            Err(_) => return INTERNAL,
+        };
+        status(b.set_theme(theme))
+    })
 }
 
 /// # Safety
@@ -389,6 +443,40 @@ mod tests {
             assert_eq!(f.count, 9);
             let token = (f.generation, f.revision);
             assert_eq!(mstya_frame_is_current(abi, token.0, token.1), OK);
+            let mut line = 99;
+            assert_eq!(
+                mstya_set_theme(abi, std::ptr::null(), 0, &mut line),
+                BAD_SIZE
+            );
+            assert_eq!(
+                mstya_set_theme(abi, std::ptr::null(), 1, &mut line),
+                BAD_POINTER
+            );
+            assert_eq!(
+                mstya_set_theme(abi, std::ptr::null(), MAX_THEME_BYTES as u32 + 1, &mut line),
+                BAD_SIZE
+            );
+            let bad = b"version=1\nwidth=NaN";
+            assert_eq!(
+                mstya_set_theme(abi, bad.as_ptr(), bad.len() as u32, &mut line),
+                BAD_VALUE
+            );
+            assert_eq!(line, 2);
+            assert_eq!(mstya_frame_is_current(abi, token.0, token.1), OK);
+            let good = b"version=1\nanchor=top-left\noffset_y=20\nwidth=400\nmagicka=#01020380";
+            assert_eq!(
+                mstya_set_theme(abi, good.as_ptr(), good.len() as u32, &mut line),
+                OK
+            );
+            assert_eq!(line, 0);
+            assert_eq!(mstya_frame_is_current(abi, token.0, token.1), STALE);
+            assert_eq!(mstya_get_frame(abi, 1920, 1080, &mut f, fsz), OK);
+            assert_eq!(f.generation, g);
+            assert_eq!(f.quads[0].x, 0.);
+            assert_eq!(f.quads[0].y, 20.);
+            assert_eq!(f.quads[0].width, 400.);
+            assert_eq!(f.quads[2].rgba, [1, 2, 3, 128]);
+            let token = (f.generation, f.revision);
             // Deliberately hold the producer mutex: render must skip, not block.
             let guard = bridge().lock().unwrap();
             assert_eq!(mstya_get_frame(abi, 1920, 1080, &mut f, fsz), BUSY);
@@ -404,6 +492,8 @@ mod tests {
             assert_eq!(mstya_transition(abi, 2, &mut g), OK);
             assert_eq!(mstya_publish(abi, &sample(old, 2), sz), WRONG_GENERATION);
             assert_eq!(mstya_publish(abi, &sample(g, 1), sz), OK);
+            assert_eq!(mstya_get_frame(abi, 1920, 1080, &mut f, fsz), OK);
+            assert_eq!(f.quads[0].width, 400.);
             assert_eq!(mstya_get_frame(abi, 0, 1080, &mut f, fsz), BAD_VALUE);
             assert_eq!(f.count, 0);
             let mut dead = sample(g, 2);

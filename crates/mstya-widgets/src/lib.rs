@@ -1,29 +1,13 @@
 #![forbid(unsafe_code)]
 use mstya_core::StateStore;
 use mstya_layout::Viewport;
-use mstya_render_api::{Color, DrawError, DrawList, Quad, Rect};
-#[derive(Debug, Clone, Copy)]
-pub struct Theme {
-    pub outline: Color,
-    pub background: Color,
-    pub fill: [Color; 3],
-}
-impl Default for Theme {
-    fn default() -> Self {
-        Self {
-            outline: Color(188, 190, 185, 225),
-            background: Color(14, 17, 19, 220),
-            fill: [
-                Color(61, 97, 140, 245),
-                Color(147, 67, 61, 245),
-                Color(84, 119, 73, 245),
-            ],
-        }
-    }
-}
+use mstya_render_api::{DrawError, DrawList, Quad, Rect};
+mod theme;
+pub use theme::{Theme, ThemeError, MAX_THEME_BYTES};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FrameError {
     InvalidViewport,
+    InvalidTheme,
     Draw(DrawError),
 }
 impl From<DrawError> for FrameError {
@@ -54,8 +38,11 @@ fn build_inner(
     theme: &Theme,
     out: &mut DrawList,
 ) -> Result<(), FrameError> {
+    if !theme.valid() {
+        return Err(FrameError::InvalidTheme);
+    }
     let slots = Viewport { width, height }
-        .vitals()
+        .vitals_with(theme.layout)
         .ok_or(FrameError::InvalidViewport)?;
     let Some(s) = store.visible_snapshot() else {
         return Ok(());
@@ -76,7 +63,7 @@ fn build_inner(
             rect: r,
             color: theme.outline,
         })?;
-        let inset = (r.h * 0.15).max(0.25);
+        let inset = (r.h * theme.inset_ratio).max(0.25).min(r.w.min(r.h) * 0.45);
         let inner = Rect {
             x: r.x + inset,
             y: r.y + inset,
@@ -142,6 +129,33 @@ mod tests {
         assert_eq!(d.quads()[6].rect, stamina);
         s.transition(Transition::BeginLoad).unwrap();
         build_frame(&s, 1920, 1080, &t, &mut d).unwrap();
+        assert!(d.quads().is_empty());
+    }
+    #[test]
+    fn custom_layout_stays_fixed_and_rejects_bad_geometry() {
+        let mut s = StateStore::new();
+        let mut d = DrawList::new();
+        let mut t = Theme::parse(b"version=1\nanchor=top-right\noffset_x=-30\noffset_y=24\nwidth=400\nheight=20\ngap=5\n").unwrap();
+        scene(&mut s, false, 50.);
+        build_frame(&s, 1920, 1080, &t, &mut d).unwrap();
+        assert_eq!(
+            d.quads()[0].rect,
+            Rect {
+                x: 1490.,
+                y: 74.,
+                w: 400.,
+                h: 20.
+            }
+        );
+        let stamina = d.quads()[0];
+        scene(&mut s, true, 50.);
+        build_frame(&s, 1920, 1080, &t, &mut d).unwrap();
+        assert_eq!(d.quads()[6], stamina);
+        t.inset_ratio = f32::NAN;
+        assert_eq!(
+            build_frame(&s, 1920, 1080, &t, &mut d),
+            Err(FrameError::InvalidTheme)
+        );
         assert!(d.quads().is_empty());
     }
     #[test]

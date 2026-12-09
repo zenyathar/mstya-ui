@@ -1,4 +1,8 @@
-# MSTYA UI 0.0.2 — native ABI foundation
+# MSTYA UI — Nordic Soul
+
+Current development milestone: **0.0.5-alpha.1**. See [Theme Core](docs/theme-alpha1.md) for user configuration and [First Blood](docs/skse-alpha3.md) for the SKSE build.
+
+## Historical milestone: 0.0.2 — native ABI foundation
 
 A standalone Rust HUD core for a future Skyrim AE 1.7.104 SKSE plugin. No runtime dependencies, no Skyrim headers, no Windows SDK, no Scaleform/InfinityUI/CNO/ImGui. This milestone is NOT a game-installable plugin.
 
@@ -33,3 +37,11 @@ Run `bash scripts/test-ffi-linux.sh` for the native C++/Rust integration test.
 The separate `graphics/` workspace adds a private-window Direct3D 11 renderer,
 not a Skyrim overlay. The original workspace remains offline-buildable. See
 [docs/dx11-preview.md](docs/dx11-preview.md) for cross-build and runtime tests.
+
+## Nordic Soul / Theme Core (v0.0.5-alpha.1)
+
+First Blood now has a reload-safe experimental SKSE overlay; see
+[docs/skse-alpha3.md](docs/skse-alpha3.md). The optional live-reloaded theme file
+configures colors, dimensions and anchoring for the game and both previews.
+See [docs/theme-alpha1.md](docs/theme-alpha1.md) for format and deployment.
+Earlier sections above describe historical milestones.

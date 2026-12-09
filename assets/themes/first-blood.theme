@@ -1,0 +1,14 @@
+# Original First Blood appearance. Colors are straight-alpha #RRGGBBAA.
+version=1
+outline=#BCBEB9E1
+background=#0E1113DC
+magicka=#3D618CF5
+health=#93433DF5
+stamina=#547749F5
+anchor=bottom-center
+width=300
+height=12
+gap=8
+offset_x=0
+offset_y=-48
+inset_ratio=0.15
