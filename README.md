@@ -27,3 +27,9 @@ Other scenes: exploration, sprint, death, loading, reloaded. SVG is a standalone
 No animation, font/texture loading, user theme files, compass, detection eye, quick menu, SKSE bridge or DX11 yet. No Cargo dependencies beyond this workspace. See docs/architecture.md for next steps and docs/ffi-v1.md for the C ABI contract.
 
 Run `bash scripts/test-ffi-linux.sh` for the native C++/Rust integration test.
+
+## Experimental DX11 preview (v0.0.3)
+
+The separate `graphics/` workspace adds a private-window Direct3D 11 renderer,
+not a Skyrim overlay. The original workspace remains offline-buildable. See
+[docs/dx11-preview.md](docs/dx11-preview.md) for cross-build and runtime tests.

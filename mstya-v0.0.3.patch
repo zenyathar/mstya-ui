@@ -1,0 +1,512 @@
+diff --git a/README.md b/README.md
+index 699bc0d..51b22d2 100644
+--- a/README.md
++++ b/README.md
+@@ -27,3 +27,9 @@ Other scenes: exploration, sprint, death, loading, reloaded. SVG is a standalone
+ No animation, font/texture loading, user theme files, compass, detection eye, quick menu, SKSE bridge or DX11 yet. No Cargo dependencies beyond this workspace. See docs/architecture.md for next steps and docs/ffi-v1.md for the C ABI contract.
+ 
+ Run `bash scripts/test-ffi-linux.sh` for the native C++/Rust integration test.
++
++## Experimental DX11 preview (v0.0.3)
++
++The separate `graphics/` workspace adds a private-window Direct3D 11 renderer,
++not a Skyrim overlay. The original workspace remains offline-buildable. See
++[docs/dx11-preview.md](docs/dx11-preview.md) for cross-build and runtime tests.
+diff --git a/assets/shaders/hud.hlsl b/assets/shaders/hud.hlsl
+new file mode 100644
+index 0000000..b3d3cfb
+--- /dev/null
++++ b/assets/shaders/hud.hlsl
+@@ -0,0 +1,10 @@
++// MSTYA-owned shader; input positions already transformed to clip coordinates.
++struct VertexIn { float2 pos : POSITION; float4 color : COLOR0; };
++struct VertexOut { float4 pos : SV_POSITION; float4 color : COLOR0; };
++VertexOut vs_main(VertexIn v) {
++    VertexOut o;
++    o.pos = float4(v.pos, 0.0, 1.0);
++    o.color = v.color;
++    return o;
++}
++float4 ps_main(VertexOut v) : SV_TARGET { return v.color; }
+diff --git a/docs/dx11-preview.md b/docs/dx11-preview.md
+new file mode 100644
+index 0000000..57b3eea
+--- /dev/null
++++ b/docs/dx11-preview.md
+@@ -0,0 +1,66 @@
++# v0.0.3 — private DX11 preview (experimental)
++
++The original root workspace remains version 0.0.2 and offline-buildable. The
++separate graphics workspace contains renderer and preview v0.0.3 and uses the
++existing ABI v1 directly. No changes to the ABI, no new game hooks. The only
++external crate is pinned winapi 0.3.9 (plus its target support dependencies).
++No borrowed game context: the preview owns a window, swap chain, device and
++immediate context. COM references are released by RAII; wrappers are !Send and
++!Sync. Resize clears the private context and releases the backbuffer RTV first.
++Errors terminate the preview with a diagnostic; no automatic device recovery.
++
++## Arch cross-build (GNU target, separate from the SKSE MSVC toolchain)
++
++Use rustup if available; Arch's system `rust` does not provide `rustup target add`.
++Install a GNU Windows linker (e.g. Arch `mingw-w64-gcc`) and Wine. Do not mix the
++GNU static libraries produced here with the eventual MSVC SKSE bridge. From
++repository root:
++
++```sh
++rustup target add x86_64-pc-windows-gnu
++command -v x86_64-w64-mingw32-gcc
++cargo test --manifest-path graphics/Cargo.toml --workspace
++CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc \
++  cargo build --manifest-path graphics/Cargo.toml --release \
++    --target x86_64-pc-windows-gnu -p mstya-dx11-preview
++wine graphics/target/x86_64-pc-windows-gnu/release/mstya-dx11-preview.exe
++```
++
++First graphics build/test resolves winapi through Cargo. Commit the generated
++`graphics/Cargo.lock` after successful resolution. Root `cargo test --workspace
++--offline` remains independent. If the Wine prefix lacks d3dcompiler_47, diagnose
++that dependency separately; shader source is compiled at startup using D3DCompile.
++Use `--warp` only as an optional diagnostic; WARP support under Wine is not assumed.
++Run in a separate Wine prefix if desired; no Skyrim files are needed.
++
++## Test checklist
++
++- 1: exploration, empty HUD; 2: sprint, stamina only; 3: combat, three bars.
++- 4: death, empty HUD; 5: load, empty HUD; 6: reload, health only.
++- Repeat 3 -> 5 -> 6 -> 4 many times; resize and maximize; minimize and restore.
++- Try narrow and ultrawide dimensions; fixed bar locations must not shift when
++  other bars disappear (layout follows viewport, not scene).
++- Escape or close window, verify clean shutdown. Shader/creation failures must
++  print diagnostics rather than proceed using null interfaces.
++- Native mesh unit tests validate clipping, alpha, ordering, capacity, and
++  invalid input. No GPU readback, pixel comparison or leak instrumentation yet.
++
++## GPU contract
++
++Up to 256 ordered RGBA quads become 1536 vertices (12 bytes each, 18 KiB bounded
++CPU and GPU buffer). CPU clips to viewport and maps pixels to NDC. A single
++triangle-list draw uses straight alpha (SRC_ALPHA, INV_SRC_ALPHA) and our own
++HLSL. This preview uses an UNORM target and blends encoded RGB values; HDR and
++linear/sRGB target handling require a future explicit policy. Full buffer upload
++is intentional here. No texture atlas, fonts, icons, fade animations, or input
++routing into the game yet.
++
++## Before attaching to Skyrim
++
++Refactor private swap-chain ownership away from reusable pipeline. Never call
++ClearState, ClearRenderTargetView, ResizeBuffers, or Present on Skyrim's behalf.
++Decide on verified render-thread integration, state restoration for all touched
++pipeline stages (or a validated isolated deferred context), buffer lifetime and
++swap-chain identity, device loss, and lifecycle synchronization. The advisory
++ABI revision check is not a lease; this single-thread preview does not solve
++that race in the game. Keep hooks disabled until those tests are complete.
+diff --git a/graphics/.gitignore b/graphics/.gitignore
+new file mode 100644
+index 0000000..b83d222
+--- /dev/null
++++ b/graphics/.gitignore
+@@ -0,0 +1 @@
++/target/
+diff --git a/graphics/Cargo.toml b/graphics/Cargo.toml
+new file mode 100644
+index 0000000..5f0cfca
+--- /dev/null
++++ b/graphics/Cargo.toml
+@@ -0,0 +1,3 @@
++[workspace]
++resolver = "2"
++members = ["renderer", "preview"]
+diff --git a/graphics/preview/Cargo.toml b/graphics/preview/Cargo.toml
+new file mode 100644
+index 0000000..5772114
+--- /dev/null
++++ b/graphics/preview/Cargo.toml
+@@ -0,0 +1,10 @@
++[package]
++name = "mstya-dx11-preview"
++version = "0.0.3"
++edition = "2021"
++rust-version = "1.75"
++
++[target.'cfg(windows)'.dependencies]
++mstya-ffi = { path = "../../crates/mstya-ffi" }
++mstya-render-dx11 = { path = "../renderer" }
++winapi = { version = "=0.3.9", features = ["winuser", "libloaderapi", "windef", "minwindef", "winnt"] }
+diff --git a/graphics/preview/src/main.rs b/graphics/preview/src/main.rs
+new file mode 100644
+index 0000000..1b0f7fd
+--- /dev/null
++++ b/graphics/preview/src/main.rs
+@@ -0,0 +1,103 @@
++#![deny(unsafe_op_in_unsafe_fn)]
++#[cfg(not(windows))]
++fn main() { eprintln!("DX11 preview is Windows-only; cross-build and run via Wine."); }
++#[cfg(windows)]
++fn main() { if let Err(e)=app::run(){eprintln!("MSTYA preview failed: {e}");std::process::exit(1);} }
++
++#[cfg(windows)]
++mod app {
++    use mstya_ffi::{self as ffi, AbiFrame, AbiSnapshot};
++    use mstya_render_dx11::PreviewSurface;
++    use std::{mem::{size_of,zeroed},ptr::{null,null_mut},sync::atomic::{AtomicU32,Ordering},time::Duration};
++    use winapi::{shared::{minwindef::{LPARAM,LRESULT,UINT,WPARAM},windef::{HWND,RECT}},um::{libloaderapi::GetModuleHandleW,winuser::*}};
++    type Result<T> = std::result::Result<T,Box<dyn std::error::Error>>;
++    static SCENE:AtomicU32=AtomicU32::new(3);
++    fn wide(s:&str)->Vec<u16>{s.encode_utf16().chain(Some(0)).collect()}
++    unsafe extern "system" fn wndproc(hwnd:HWND,msg:UINT,w:WPARAM,l:LPARAM)->LRESULT{
++        match msg {
++            WM_CLOSE => { unsafe{PostQuitMessage(0)};0 }, // drop surface before destroying HWND
++            WM_DESTROY => {unsafe{PostQuitMessage(0)};0},
++            WM_KEYDOWN => {match w {0x31..=0x36=>SCENE.store((w-0x30) as u32,Ordering::Relaxed),0x1b=>unsafe{PostQuitMessage(0)},_=>{}};0},
++            _=>unsafe{DefWindowProcW(hwnd,msg,w,l)},
++        }
++    }
++    struct Window(HWND);
++    impl Drop for Window {fn drop(&mut self){unsafe{if IsWindow(self.0)!=0{DestroyWindow(self.0);}}}}
++    fn status(call:&str,s:u32)->Result<()> {if s==ffi::OK{Ok(())}else{Err(format!("{call}: status {s}").into())}}
++    fn transition(event:u32)->Result<u64>{let mut generation=0;status("transition",unsafe{ffi::mstya_transition(ffi::ABI_VERSION,event,&mut generation)})?;Ok(generation)}
++    fn scene(index:u32)->Result<&'static str>{
++        let (name,flags,values)=match index{
++            1=>("Exploration",ffi::ALIVE,[100.,100.,100.]),
++            2=>("Sprint",ffi::ALIVE,[100.,100.,43.]),
++            3=>("Combat",ffi::ALIVE|ffi::IN_COMBAT,[65.,82.,34.]),
++            4=>("Death",ffi::IN_COMBAT,[0.,30.,20.]),
++            5=>{transition(1)?;return Ok("Loading");},
++            6=>("Reloaded",ffi::ALIVE,[95.,100.,100.]),
++            _=>return Err("invalid scene".into()),
++        };
++        let generation=if index==6 {transition(1)?;transition(2)?}else{transition(4)?};
++        let snapshot=AbiSnapshot{generation,sequence:1,health:values[0],health_max:100.,magicka:values[1],magicka_max:100.,stamina:values[2],stamina_max:100.,flags,reserved:0};
++        status("publish",unsafe{ffi::mstya_publish(ffi::ABI_VERSION,&snapshot,size_of::<AbiSnapshot>() as u32)})?;
++        Ok(name)
++    }
++    fn client(hwnd:HWND)->Result<(u32,u32)>{
++        let mut r:RECT=unsafe{zeroed()};
++        if unsafe{GetClientRect(hwnd,&mut r)}==0{return Err(std::io::Error::last_os_error().into());}
++        Ok(((r.right-r.left).max(0) as u32,(r.bottom-r.top).max(0) as u32))
++    }
++    pub fn run()->Result<()> {
++        let warp=std::env::args().skip(1).any(|s|s=="--warp");
++        // SAFETY: all window/graphics operations occur on this one thread;
++        // Window outlives PreviewSurface (reverse local drop order).
++        let window=unsafe{
++            SetProcessDPIAware();
++            let instance=GetModuleHandleW(null());
++            if instance.is_null(){return Err(std::io::Error::last_os_error().into());}
++            let class=wide("MSTYA_DX11_Preview");
++            let mut wc:WNDCLASSW=zeroed();wc.lpfnWndProc=Some(wndproc);wc.hInstance=instance;wc.lpszClassName=class.as_ptr();wc.hCursor=LoadCursorW(null_mut(),IDC_ARROW);
++            if RegisterClassW(&wc)==0{return Err(std::io::Error::last_os_error().into());}
++            let title=wide("MSTYA DX11 Preview");
++            let hwnd=CreateWindowExW(0,class.as_ptr(),title.as_ptr(),WS_OVERLAPPEDWINDOW,CW_USEDEFAULT,CW_USEDEFAULT,1280,800,null_mut(),null_mut(),instance,null_mut());
++            if hwnd.is_null(){return Err(std::io::Error::last_os_error().into());}
++            Window(hwnd)
++        };
++        let (w,h)=client(window.0)?;
++        let mut surface=unsafe{PreviewSurface::new(window.0,w,h,warp)}?;
++        unsafe{ShowWindow(window.0,SW_SHOW);}
++        let mut active=0;
++        let mut frame=AbiFrame::default();
++        println!("MSTYA DX11 preview: 1 exploration | 2 sprint | 3 combat | 4 death | 5 load | 6 reload | Esc exit");
++        'running:loop{
++            let mut msg:MSG=unsafe{zeroed()};
++            while unsafe{PeekMessageW(&mut msg,null_mut(),0,0,PM_REMOVE)}!=0 {
++                if msg.message==WM_QUIT{break 'running;}
++                unsafe{TranslateMessage(&msg);DispatchMessageW(&msg);}
++            }
++            let desired=SCENE.load(Ordering::Relaxed);
++            if active!=desired{
++                let name=scene(desired)?;active=desired;
++                unsafe{SetWindowTextW(window.0,wide(&format!("MSTYA DX11 | {name} | 1-6 scenes | Esc exit")).as_ptr());}
++                println!("Scene: {name}");
++            }
++            let (w,h)=client(window.0)?;
++            if w==0||h==0||unsafe{IsIconic(window.0)}!=0{std::thread::sleep(Duration::from_millis(50));continue;}
++            surface.resize(w,h)?;
++            let s=unsafe{ffi::mstya_get_frame(ffi::ABI_VERSION,w,h,&mut frame,size_of::<AbiFrame>() as u32)};
++            match s {
++                ffi::OK=>{
++                    match ffi::mstya_frame_is_current(ffi::ABI_VERSION,frame.generation,frame.revision){
++                        ffi::OK=>surface.draw(&frame)?,
++                        ffi::STALE|ffi::BUSY=>surface.draw(&AbiFrame::default())?,
++                        s=>status("freshness",s)?,
++                    }
++                },
++                ffi::BUSY=>surface.draw(&AbiFrame::default())?,
++                s=>status("get_frame",s)?,
++            }
++            // Avoid a hot spin if an implementation returns immediately from Present.
++            std::thread::sleep(Duration::from_millis(2));
++        }
++        println!("MSTYA DX11 preview: clean shutdown");
++        Ok(())
++    }
++}
+diff --git a/graphics/renderer/Cargo.toml b/graphics/renderer/Cargo.toml
+new file mode 100644
+index 0000000..a98c590
+--- /dev/null
++++ b/graphics/renderer/Cargo.toml
+@@ -0,0 +1,11 @@
++[package]
++name = "mstya-render-dx11"
++version = "0.0.3"
++edition = "2021"
++rust-version = "1.75"
++
++[dependencies]
++mstya-ffi = { path = "../../crates/mstya-ffi" }
++
++[target.'cfg(windows)'.dependencies]
++winapi = { version = "=0.3.9", features = ["d3d11", "d3dcommon", "d3dcompiler", "dxgi", "dxgiformat", "dxgitype", "unknwnbase", "windef", "minwindef", "winnt", "winerror"] }
+diff --git a/graphics/renderer/src/dx11.rs b/graphics/renderer/src/dx11.rs
+new file mode 100644
+index 0000000..5e9a1c3
+--- /dev/null
++++ b/graphics/renderer/src/dx11.rs
+@@ -0,0 +1,147 @@
++//! All COM objects are owned here, on the preview's UI/render thread.
++//! No external context, game hooks, or pipeline save/restore in this milestone.
++use crate::mesh::{Mesh, MeshError, Vertex, MAX_VERTICES};
++use mstya_ffi::AbiFrame;
++use std::{marker::PhantomData, mem::{size_of, zeroed}, ptr::{null, null_mut}, rc::Rc};
++use winapi::{
++    Interface,
++    shared::{dxgi::*, dxgiformat::*, dxgitype::*, minwindef::{FALSE, TRUE}, windef::HWND},
++    um::{d3d11::*, d3dcommon::*, d3dcompiler::D3DCompile, unknwnbase::IUnknown},
++};
++
++#[derive(Debug)]
++pub enum RenderError { HResult(&'static str, i32), Null(&'static str), Shader(String, i32), Mesh(MeshError), InvalidSize }
++impl std::fmt::Display for RenderError { fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result { write!(f,"{self:?}") } }
++impl std::error::Error for RenderError {}
++fn hr(name:&'static str, value:i32)->Result<(),RenderError> { if value<0 {Err(RenderError::HResult(name,value))}else{Ok(())} }
++
++// Own exactly one COM reference; !Send + !Sync, no manual release by clients.
++struct Com<T> { ptr:*mut T, _thread:PhantomData<Rc<()>> }
++impl<T> Com<T> {
++    fn empty()->Self { Self{ptr:null_mut(),_thread:PhantomData} }
++    fn out(&mut self)->*mut *mut T { assert!(self.ptr.is_null()); &mut self.ptr }
++    fn checked(self,name:&'static str)->Result<Self,RenderError>{if self.ptr.is_null(){Err(RenderError::Null(name))}else{Ok(self)}}
++    fn get(&self)->*mut T { self.ptr }
++}
++impl<T> Drop for Com<T> {fn drop(&mut self){if !self.ptr.is_null(){
++    // SAFETY: all instances are COM interface pointers returned by DX APIs.
++    unsafe{(*(self.ptr.cast::<IUnknown>())).Release();}
++}}}
++
++fn shader(entry:&[u8],target:&[u8])->Result<Com<ID3DBlob>,RenderError>{
++    let source=include_bytes!("../../../assets/shaders/hud.hlsl");
++    let mut blob=Com::<ID3DBlob>::empty();let mut errors=Com::<ID3DBlob>::empty();
++    // SAFETY: static source and nul-terminated entry/target; output slots owned here.
++    let result=unsafe{D3DCompile(source.as_ptr().cast(),source.len(),null(),null(),null_mut(),entry.as_ptr().cast(),target.as_ptr().cast(),0,0,blob.out(),errors.out())};
++    if result<0 {
++        let message=if errors.get().is_null(){String::new()}else{unsafe{
++            let ptr=(*errors.get()).GetBufferPointer().cast::<u8>();let len=(*errors.get()).GetBufferSize();
++            if ptr.is_null() || len==0 {String::new()}else{String::from_utf8_lossy(std::slice::from_raw_parts(ptr,len)).into_owned()}
++        }};
++        return Err(RenderError::Shader(message,result));
++    }
++    blob.checked("D3DCompile")
++}
++
++struct Pipeline {
++    vertex:Com<ID3D11VertexShader>, pixel:Com<ID3D11PixelShader>, layout:Com<ID3D11InputLayout>,
++    buffer:Com<ID3D11Buffer>, blend:Com<ID3D11BlendState>, raster:Com<ID3D11RasterizerState>,
++}
++impl Pipeline {
++    fn new(device:&Com<ID3D11Device>)->Result<Self,RenderError>{
++        let vs=shader(b"vs_main\0",b"vs_5_0\0")?;let ps=shader(b"ps_main\0",b"ps_5_0\0")?;
++        let mut vertex=Com::empty();let mut pixel=Com::empty();let mut layout=Com::empty();let mut buffer=Com::empty();let mut blend=Com::empty();let mut raster=Com::empty();
++        // SAFETY: valid device and shader blobs; fixed initialized descriptions and output slots.
++        unsafe {
++            let d=&*device.get();
++            hr("CreateVertexShader",d.CreateVertexShader((*vs.get()).GetBufferPointer(),(*vs.get()).GetBufferSize(),null_mut(),vertex.out()))?;
++            hr("CreatePixelShader",d.CreatePixelShader((*ps.get()).GetBufferPointer(),(*ps.get()).GetBufferSize(),null_mut(),pixel.out()))?;
++            let inputs=[
++                D3D11_INPUT_ELEMENT_DESC{SemanticName:b"POSITION\0".as_ptr().cast(),SemanticIndex:0,Format:DXGI_FORMAT_R32G32_FLOAT,InputSlot:0,AlignedByteOffset:0,InputSlotClass:D3D11_INPUT_PER_VERTEX_DATA,InstanceDataStepRate:0},
++                D3D11_INPUT_ELEMENT_DESC{SemanticName:b"COLOR\0".as_ptr().cast(),SemanticIndex:0,Format:DXGI_FORMAT_R8G8B8A8_UNORM,InputSlot:0,AlignedByteOffset:8,InputSlotClass:D3D11_INPUT_PER_VERTEX_DATA,InstanceDataStepRate:0},
++            ];
++            hr("CreateInputLayout",d.CreateInputLayout(inputs.as_ptr(),inputs.len() as u32,(*vs.get()).GetBufferPointer(),(*vs.get()).GetBufferSize(),layout.out()))?;
++            let desc=D3D11_BUFFER_DESC{ByteWidth:(MAX_VERTICES*size_of::<Vertex>()) as u32,Usage:D3D11_USAGE_DEFAULT,BindFlags:D3D11_BIND_VERTEX_BUFFER,CPUAccessFlags:0,MiscFlags:0,StructureByteStride:0};
++            hr("CreateBuffer",d.CreateBuffer(&desc,null(),buffer.out()))?;
++            let target=D3D11_RENDER_TARGET_BLEND_DESC{BlendEnable:TRUE,SrcBlend:D3D11_BLEND_SRC_ALPHA,DestBlend:D3D11_BLEND_INV_SRC_ALPHA,BlendOp:D3D11_BLEND_OP_ADD,SrcBlendAlpha:D3D11_BLEND_ONE,DestBlendAlpha:D3D11_BLEND_INV_SRC_ALPHA,BlendOpAlpha:D3D11_BLEND_OP_ADD,RenderTargetWriteMask:D3D11_COLOR_WRITE_ENABLE_ALL as u8};
++            let desc=D3D11_BLEND_DESC{AlphaToCoverageEnable:FALSE,IndependentBlendEnable:FALSE,RenderTarget:[target;8]};
++            hr("CreateBlendState",d.CreateBlendState(&desc,blend.out()))?;
++            let desc=D3D11_RASTERIZER_DESC{FillMode:D3D11_FILL_SOLID,CullMode:D3D11_CULL_NONE,FrontCounterClockwise:FALSE,DepthBias:0,DepthBiasClamp:0.,SlopeScaledDepthBias:0.,DepthClipEnable:TRUE,ScissorEnable:FALSE,MultisampleEnable:FALSE,AntialiasedLineEnable:FALSE};
++            hr("CreateRasterizerState",d.CreateRasterizerState(&desc,raster.out()))?;
++        }
++        Ok(Self{vertex:vertex.checked("VS")?,pixel:pixel.checked("PS")?,layout:layout.checked("layout")?,buffer:buffer.checked("buffer")?,blend:blend.checked("blend")?,raster:raster.checked("raster")?})
++    }
++}
++
++/// Private preview swap chain. Not suitable for borrowing Skyrim's immediate context.
++pub struct PreviewSurface {
++    target:Option<Com<ID3D11RenderTargetView>>, pipeline:Pipeline, mesh:Mesh,
++    context:Com<ID3D11DeviceContext>, swap:Com<IDXGISwapChain>, device:Com<ID3D11Device>, width:u32,height:u32,
++}
++impl PreviewSurface {
++    /// # Safety
++    /// `hwnd` must be a live window on this thread, and remain live until this surface is dropped.
++    /// The caller must exclusively own the window's swap chain and pump its messages.
++    pub unsafe fn new(hwnd:HWND,width:u32,height:u32,warp:bool)->Result<Self,RenderError>{
++        if hwnd.is_null() || width==0 || height==0 || width>16384 || height>16384{return Err(RenderError::InvalidSize);}
++        let mut device=Com::empty();let mut context=Com::empty();let mut swap=Com::empty();
++        let mut desc:DXGI_SWAP_CHAIN_DESC=unsafe{zeroed()};
++        desc.BufferDesc.Width=width;desc.BufferDesc.Height=height;desc.BufferDesc.Format=DXGI_FORMAT_R8G8B8A8_UNORM;
++        desc.SampleDesc.Count=1;desc.BufferUsage=DXGI_USAGE_RENDER_TARGET_OUTPUT;desc.BufferCount=2;desc.OutputWindow=hwnd;desc.Windowed=TRUE;desc.SwapEffect=DXGI_SWAP_EFFECT_DISCARD;
++        let levels=[D3D_FEATURE_LEVEL_11_0];
++        // SAFETY: live HWND per caller; valid descriptors and distinct output storage.
++        unsafe{hr("D3D11CreateDeviceAndSwapChain",D3D11CreateDeviceAndSwapChain(null_mut(),if warp{D3D_DRIVER_TYPE_WARP}else{D3D_DRIVER_TYPE_HARDWARE},null_mut(),0,levels.as_ptr(),1,D3D11_SDK_VERSION,&desc,swap.out(),device.out(),null_mut(),context.out()))?;}
++        let device=device.checked("device")?;let context=context.checked("context")?;let swap=swap.checked("swap chain")?;
++        let pipeline=Pipeline::new(&device)?;
++        let mut surface=Self{target:None,pipeline,mesh:Mesh::default(),context,swap,device,width,height};
++        surface.create_target()?;Ok(surface)
++    }
++    fn create_target(&mut self)->Result<(),RenderError>{
++        let mut texture=Com::<ID3D11Texture2D>::empty();let mut target=Com::<ID3D11RenderTargetView>::empty();
++        // SAFETY: private live swap chain; IID matches output interface; no retained texture pointer.
++        unsafe{
++            hr("GetBuffer",(*self.swap.get()).GetBuffer(0,&ID3D11Texture2D::uuidof(),texture.out().cast()))?;
++            let texture=texture.checked("backbuffer")?;
++            hr("CreateRenderTargetView",(*self.device.get()).CreateRenderTargetView(texture.get().cast(),null(),target.out()))?;
++        }
++        self.target=Some(target.checked("render target")?);Ok(())
++    }
++    pub fn resize(&mut self,width:u32,height:u32)->Result<(),RenderError>{
++        if width==0||height==0||width>16384||height>16384{return Err(RenderError::InvalidSize);}
++        if (width,height)==(self.width,self.height)&&self.target.is_some(){return Ok(());}
++        // SAFETY: private immediate context; release ALL backbuffer references before resize.
++        unsafe{(*self.context.get()).ClearState();}
++        self.target=None;
++        unsafe{hr("ResizeBuffers",(*self.swap.get()).ResizeBuffers(0,width,height,DXGI_FORMAT_UNKNOWN,0))?;}
++        self.width=width;self.height=height;self.create_target()
++    }
++    pub fn draw(&mut self,frame:&AbiFrame)->Result<(),RenderError>{
++        self.mesh.build(frame,self.width,self.height).map_err(RenderError::Mesh)?;
++        let target=self.target.as_ref().ok_or(RenderError::Null("render target"))?.get();
++        let p=&self.pipeline;
++        let viewport=D3D11_VIEWPORT{TopLeftX:0.,TopLeftY:0.,Width:self.width as f32,Height:self.height as f32,MinDepth:0.,MaxDepth:1.};
++        let stride=size_of::<Vertex>() as u32;let offset=0u32;
++        // SAFETY: exclusively owned context, all pointers live during calls. UpdateSubresource
++        // copies the entire initialized fixed-size CPU array matching buffer ByteWidth.
++        unsafe{
++            let c=&*self.context.get();
++            c.OMSetRenderTargets(1,&target,null_mut());
++            c.ClearRenderTargetView(target,&[0.145,0.176,0.188,1.0]);
++            if !self.mesh.vertices().is_empty(){
++                c.UpdateSubresource(p.buffer.get().cast(),0,null(),self.mesh.storage().as_ptr().cast(),0,0);
++                c.RSSetViewports(1,&viewport);c.RSSetState(p.raster.get());
++                c.IASetInputLayout(p.layout.get());c.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
++                c.IASetVertexBuffers(0,1,&p.buffer.get(),&stride,&offset);
++                c.VSSetShader(p.vertex.get(),null(),0);c.PSSetShader(p.pixel.get(),null(),0);
++                c.OMSetBlendState(p.blend.get(),&[0.0;4],u32::MAX);
++                c.Draw(self.mesh.vertices().len() as u32,0);
++            }
++            hr("Present",(*self.swap.get()).Present(1,0))?;
++        }
++        Ok(())
++    }
++}
++impl Drop for PreviewSurface {fn drop(&mut self){
++    // SAFETY: this is our private immediate context, never the game's.
++    unsafe{(*self.context.get()).ClearState();}
++}}
+diff --git a/graphics/renderer/src/lib.rs b/graphics/renderer/src/lib.rs
+new file mode 100644
+index 0000000..3942feb
+--- /dev/null
++++ b/graphics/renderer/src/lib.rs
+@@ -0,0 +1,7 @@
++#![deny(unsafe_op_in_unsafe_fn)]
++//! Experimental private-context renderer. Do not attach to a game context yet.
++pub mod mesh;
++#[cfg(windows)]
++mod dx11;
++#[cfg(windows)]
++pub use dx11::{PreviewSurface, RenderError};
+diff --git a/graphics/renderer/src/mesh.rs b/graphics/renderer/src/mesh.rs
+new file mode 100644
+index 0000000..b34eada
+--- /dev/null
++++ b/graphics/renderer/src/mesh.rs
+@@ -0,0 +1,80 @@
++#![forbid(unsafe_code)]
++//! Pixel-space ABI quads -> clipped triangle list in normalized device coordinates.
++use mstya_ffi::{AbiFrame, MAX_QUADS};
++
++pub const MAX_VERTICES: usize = MAX_QUADS * 6;
++#[repr(C)]
++#[derive(Clone, Copy, Debug, Default, PartialEq)]
++pub struct Vertex {
++    pub pos: [f32; 2],
++    pub rgba: [u8; 4],
++}
++const _: () = assert!(std::mem::size_of::<Vertex>() == 12);
++#[derive(Debug, PartialEq, Eq)]
++pub enum MeshError { InvalidViewport, InvalidFrame, InvalidGeometry }
++
++pub struct Mesh {
++    vertices: [Vertex; MAX_VERTICES],
++    len: usize,
++}
++impl Default for Mesh {
++    fn default() -> Self { Self { vertices: [Vertex::default(); MAX_VERTICES], len: 0 } }
++}
++impl Mesh {
++    pub fn vertices(&self) -> &[Vertex] { &self.vertices[..self.len] }
++    #[cfg(windows)]
++    pub(crate) fn storage(&self) -> &[Vertex; MAX_VERTICES] { &self.vertices }
++    pub fn build(&mut self, frame: &AbiFrame, width: u32, height: u32) -> Result<(), MeshError> {
++        self.len = 0;
++        if width == 0 || height == 0 || width > 16384 || height > 16384 { return Err(MeshError::InvalidViewport); }
++        if frame.count as usize > MAX_QUADS || frame.reserved != 0 { return Err(MeshError::InvalidFrame); }
++        let w = width as f32;
++        let h = height as f32;
++        // Validate the entire input before producing any vertices.
++        let quads = &frame.quads[..frame.count as usize];
++        if quads.iter().any(|q| ![q.x,q.y,q.width,q.height,q.x+q.width,q.y+q.height].iter().all(|v| v.is_finite()) || q.width <= 0.0 || q.height <= 0.0) {
++            return Err(MeshError::InvalidGeometry);
++        }
++        for q in quads {
++            let x0 = q.x.clamp(0.0,w);
++            let x1 = (q.x+q.width).clamp(0.0,w);
++            let y0 = q.y.clamp(0.0,h);
++            let y1 = (q.y+q.height).clamp(0.0,h);
++            if x1 <= x0 || y1 <= y0 || q.rgba[3] == 0 { continue; }
++            let v = |x,y| Vertex { pos: [2.0*x/w-1.0, 1.0-2.0*y/h], rgba:q.rgba };
++            let (a,b,c,d) = (v(x0,y0), v(x1,y0), v(x1,y1), v(x0,y1));
++            self.vertices[self.len..self.len+6].copy_from_slice(&[a,b,c,a,c,d]);
++            self.len += 6;
++        }
++        Ok(())
++    }
++}
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use mstya_ffi::AbiQuad;
++    fn frame() -> AbiFrame {
++        let mut f=AbiFrame::default(); f.count=1;
++        f.quads[0]=AbiQuad{x:0.,y:0.,width:100.,height:50.,rgba:[10,20,30,128]}; f
++    }
++    #[test] fn corners_and_alpha() {
++        let mut m=Mesh::default();m.build(&frame(),100,50).unwrap();
++        assert_eq!(m.vertices().len(),6);assert_eq!(m.vertices()[0].pos,[-1.,1.]);
++        assert_eq!(m.vertices()[2].pos,[1.,-1.]);assert_eq!(m.vertices()[0].rgba,[10,20,30,128]);
++    }
++    #[test] fn clipped_and_outside() {
++        let mut f=frame();f.quads[0].x=-50.;f.quads[0].y=25.;
++        let mut m=Mesh::default();m.build(&f,100,50).unwrap();assert_eq!(m.vertices()[0].pos,[-1.,0.]);assert_eq!(m.vertices()[2].pos,[0.,-1.]);
++        f.quads[0].x=110.;m.build(&f,100,50).unwrap();assert!(m.vertices().is_empty());
++    }
++    #[test] fn invalid_clears_previous_mesh() {
++        let mut f=frame();let mut m=Mesh::default();m.build(&f,100,50).unwrap();
++        f.count=257;assert_eq!(m.build(&f,100,50),Err(MeshError::InvalidFrame));assert!(m.vertices().is_empty());
++        f.count=1;f.quads[0].x=f32::NAN;assert_eq!(m.build(&f,100,50),Err(MeshError::InvalidGeometry));
++        assert_eq!(m.build(&f,0,50),Err(MeshError::InvalidViewport));
++    }
++    #[test] fn capacity_and_order() {
++        let mut f=frame();f.count=MAX_QUADS as u32;let q=f.quads[0];f.quads.fill(q);f.quads[MAX_QUADS-1].rgba=[255,0,0,255];
++        let mut m=Mesh::default();m.build(&f,100,50).unwrap();assert_eq!(m.vertices().len(),MAX_VERTICES);assert_eq!(m.vertices()[MAX_VERTICES-1].rgba,[255,0,0,255]);
++    }
++}

@@ -1,0 +1,10 @@
+[package]
+name = "mstya-dx11-preview"
+version = "0.0.3"
+edition = "2021"
+rust-version = "1.75"
+
+[target.'cfg(windows)'.dependencies]
+mstya-ffi = { path = "../../crates/mstya-ffi" }
+mstya-render-dx11 = { path = "../renderer" }
+winapi = { version = "=0.3.9", features = ["winuser", "libloaderapi", "windef", "minwindef", "winnt"] }
