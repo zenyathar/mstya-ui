@@ -4,18 +4,27 @@ version = 3
 
 [[package]]
 name = "mstya-core"
-version = "0.0.1"
+version = "0.0.2"
+
+[[package]]
+name = "mstya-ffi"
+version = "0.0.2"
+dependencies = [
+ "mstya-core",
+ "mstya-render-api",
+ "mstya-widgets",
+]
 
 [[package]]
 name = "mstya-layout"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "mstya-render-api",
 ]
 
 [[package]]
 name = "mstya-preview"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "mstya-core",
  "mstya-render-api",
@@ -24,11 +33,11 @@ dependencies = [
 
 [[package]]
 name = "mstya-render-api"
-version = "0.0.1"
+version = "0.0.2"
 
 [[package]]
 name = "mstya-widgets"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "mstya-core",
  "mstya-layout",

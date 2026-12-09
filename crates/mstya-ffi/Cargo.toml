@@ -1,0 +1,13 @@
+[package]
+name = "mstya-ffi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[lib]
+crate-type = ["rlib", "staticlib"]
+
+[dependencies]
+mstya-core = { path = "../mstya-core" }
+mstya-render-api = { path = "../mstya-render-api" }
+mstya-widgets = { path = "../mstya-widgets" }

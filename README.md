@@ -1,4 +1,4 @@
-# MSTYA UI 0.0.1 — headless foundation
+# MSTYA UI 0.0.2 — native ABI foundation
 
 A standalone Rust HUD core for a future Skyrim AE 1.7.104 SKSE plugin. No runtime dependencies, no Skyrim headers, no Windows SDK, no Scaleform/InfinityUI/CNO/ImGui. This milestone is NOT a game-installable plugin.
 
@@ -22,4 +22,8 @@ Other scenes: exploration, sprint, death, loading, reloaded. SVG is a standalone
 - Bounded draw list (256 quads) and viewport validation. Basic in-code color theme.
 - Six synthetic preview scenes and unit tests.
 
-No animation, font/texture loading, user theme files, compass, detection eye, quick menu, FFI, SKSE bridge or DX11 yet. No Cargo dependencies beyond this workspace. See docs/architecture.md for next steps.
+- Versioned C ABI, synchronized latest snapshot, bounded frame copy and C++ smoke test.
+
+No animation, font/texture loading, user theme files, compass, detection eye, quick menu, SKSE bridge or DX11 yet. No Cargo dependencies beyond this workspace. See docs/architecture.md for next steps and docs/ffi-v1.md for the C ABI contract.
+
+Run `bash scripts/test-ffi-linux.sh` for the native C++/Rust integration test.

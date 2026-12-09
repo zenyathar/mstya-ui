@@ -1,0 +1,666 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 8264033..c93e3d5 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -1,8 +1,8 @@
+ [workspace]
+ resolver = "2"
+-members = ["crates/mstya-core", "crates/mstya-render-api", "crates/mstya-layout", "crates/mstya-widgets", "tools/preview"]
++members = ["crates/mstya-core", "crates/mstya-render-api", "crates/mstya-layout", "crates/mstya-widgets", "tools/preview", "crates/mstya-ffi"]
+ 
+ [workspace.package]
+-version = "0.0.1"
++version = "0.0.2"
+ edition = "2021"
+ rust-version = "1.75"
+diff --git a/README.md b/README.md
+index 0e26567..699bc0d 100644
+--- a/README.md
++++ b/README.md
+@@ -1,4 +1,4 @@
+-# MSTYA UI 0.0.1 — headless foundation
++# MSTYA UI 0.0.2 — native ABI foundation
+ 
+ A standalone Rust HUD core for a future Skyrim AE 1.7.104 SKSE plugin. No runtime dependencies, no Skyrim headers, no Windows SDK, no Scaleform/InfinityUI/CNO/ImGui. This milestone is NOT a game-installable plugin.
+ 
+@@ -22,4 +22,8 @@ Other scenes: exploration, sprint, death, loading, reloaded. SVG is a standalone
+ - Bounded draw list (256 quads) and viewport validation. Basic in-code color theme.
+ - Six synthetic preview scenes and unit tests.
+ 
+-No animation, font/texture loading, user theme files, compass, detection eye, quick menu, FFI, SKSE bridge or DX11 yet. No Cargo dependencies beyond this workspace. See docs/architecture.md for next steps.
++- Versioned C ABI, synchronized latest snapshot, bounded frame copy and C++ smoke test.
++
++No animation, font/texture loading, user theme files, compass, detection eye, quick menu, SKSE bridge or DX11 yet. No Cargo dependencies beyond this workspace. See docs/architecture.md for next steps and docs/ffi-v1.md for the C ABI contract.
++
++Run `bash scripts/test-ffi-linux.sh` for the native C++/Rust integration test.
+diff --git a/crates/mstya-ffi/Cargo.toml b/crates/mstya-ffi/Cargo.toml
+new file mode 100644
+index 0000000..2c783e6
+--- /dev/null
++++ b/crates/mstya-ffi/Cargo.toml
+@@ -0,0 +1,13 @@
++[package]
++name = "mstya-ffi"
++version.workspace = true
++edition.workspace = true
++rust-version.workspace = true
++
++[lib]
++crate-type = ["rlib", "staticlib"]
++
++[dependencies]
++mstya-core = { path = "../mstya-core" }
++mstya-render-api = { path = "../mstya-render-api" }
++mstya-widgets = { path = "../mstya-widgets" }
+diff --git a/crates/mstya-ffi/src/lib.rs b/crates/mstya-ffi/src/lib.rs
+new file mode 100644
+index 0000000..5e2b5a6
+--- /dev/null
++++ b/crates/mstya-ffi/src/lib.rs
+@@ -0,0 +1,311 @@
++#![deny(unsafe_op_in_unsafe_fn)]
++//! Process-lifetime C ABI. Foreign pointers are borrowed for one call only.
++use mstya_core::{Reject, Snapshot, StateStore, Transition, TransitionError, Vital, Vitals};
++use mstya_render_api::{DrawList, Quad};
++use mstya_widgets::{build_frame, FrameError, Theme};
++use std::mem::{align_of, size_of};
++use std::panic::{catch_unwind, AssertUnwindSafe};
++use std::sync::{Mutex, OnceLock, TryLockError};
++
++pub const ABI_VERSION: u32 = 1;
++pub const MAX_QUADS: usize = 256;
++pub const OK: u32 = 0;
++pub const BAD_ABI: u32 = 1;
++pub const BAD_POINTER: u32 = 2;
++pub const BAD_SIZE: u32 = 3;
++pub const BAD_VALUE: u32 = 4;
++pub const WRONG_PHASE: u32 = 5;
++pub const WRONG_GENERATION: u32 = 6;
++pub const OUT_OF_ORDER: u32 = 7;
++pub const INVALID_VITALS: u32 = 8;
++pub const BUSY: u32 = 9;
++pub const INTERNAL: u32 = 10;
++pub const STALE: u32 = 11;
++pub const EXHAUSTED: u32 = 12;
++
++pub const ALIVE: u32 = 1;
++pub const IN_COMBAT: u32 = 2;
++pub const SNEAKING: u32 = 4;
++
++#[repr(C)]
++#[derive(Clone, Copy, Debug, Default)]
++pub struct AbiSnapshot {
++    pub generation: u64,
++    pub sequence: u64,
++    pub health: f32,
++    pub health_max: f32,
++    pub magicka: f32,
++    pub magicka_max: f32,
++    pub stamina: f32,
++    pub stamina_max: f32,
++    pub flags: u32,
++    pub reserved: u32,
++}
++
++#[repr(C)]
++#[derive(Clone, Copy, Debug, Default, PartialEq)]
++pub struct AbiQuad {
++    pub x: f32,
++    pub y: f32,
++    pub width: f32,
++    pub height: f32,
++    pub rgba: [u8; 4],
++}
++
++#[repr(C)]
++pub struct AbiFrame {
++    pub generation: u64,
++    pub revision: u64,
++    pub count: u32,
++    pub reserved: u32,
++    pub quads: [AbiQuad; MAX_QUADS],
++}
++
++impl Default for AbiFrame {
++    fn default() -> Self {
++        Self {
++            generation: 0,
++            revision: 0,
++            count: 0,
++            reserved: 0,
++            quads: [AbiQuad::default(); MAX_QUADS],
++        }
++    }
++}
++
++// Freeze the ABI on supported 64-bit targets. No Rust bool/enum/Vec crosses it.
++const _: () = assert!(size_of::<AbiSnapshot>() == 48);
++const _: () = assert!(size_of::<AbiQuad>() == 20);
++const _: () = assert!(size_of::<AbiFrame>() == 5144);
++const _: () = assert!(DrawList::LIMIT == MAX_QUADS);
++
++impl From<Quad> for AbiQuad {
++    fn from(q: Quad) -> Self {
++        let c = q.color;
++        Self { x: q.rect.x, y: q.rect.y, width: q.rect.w, height: q.rect.h,
++            rgba: [c.0, c.1, c.2, c.3] }
++    }
++}
++
++impl TryFrom<AbiSnapshot> for Snapshot {
++    type Error = u32;
++    fn try_from(s: AbiSnapshot) -> Result<Self, Self::Error> {
++        if s.reserved != 0 || s.flags & !(ALIVE | IN_COMBAT | SNEAKING) != 0 {
++            return Err(BAD_VALUE);
++        }
++        Ok(Self {
++            generation: s.generation, sequence: s.sequence,
++            vitals: Vitals {
++                health: Vital { current: s.health, maximum: s.health_max },
++                magicka: Vital { current: s.magicka, maximum: s.magicka_max },
++                stamina: Vital { current: s.stamina, maximum: s.stamina_max },
++            },
++            alive: s.flags & ALIVE != 0,
++            in_combat: s.flags & IN_COMBAT != 0,
++            sneaking: s.flags & SNEAKING != 0,
++        })
++    }
++}
++
++struct Bridge {
++    store: StateStore,
++    revision: u64,
++    draw: DrawList,
++}
++
++impl Bridge {
++    fn new() -> Self {
++        Self { store: StateStore::new(), revision: 0, draw: DrawList::new() }
++    }
++    fn transition(&mut self, event: Transition) -> Result<u64, u32> {
++        let next = self.revision.checked_add(1).ok_or(EXHAUSTED)?;
++        let generation = self.store.transition(event).map_err(|e| match e {
++            TransitionError::InvalidTransition => WRONG_PHASE,
++            TransitionError::GenerationExhausted => EXHAUSTED,
++        })?;
++        self.revision = next;
++        self.draw.clear();
++        Ok(generation)
++    }
++    fn publish(&mut self, snapshot: Snapshot) -> Result<(), u32> {
++        let next = self.revision.checked_add(1).ok_or(EXHAUSTED)?;
++        self.store.publish(snapshot).map_err(|e| match e {
++            Reject::WrongPhase => WRONG_PHASE,
++            Reject::WrongGeneration => WRONG_GENERATION,
++            Reject::OutOfOrder => OUT_OF_ORDER,
++            Reject::InvalidVitals => INVALID_VITALS,
++        })?;
++        self.revision = next;
++        Ok(())
++    }
++    fn frame(&mut self, width: u32, height: u32) -> Result<AbiFrame, u32> {
++        build_frame(&self.store, width, height, &Theme::default(), &mut self.draw)
++            .map_err(|e| match e { FrameError::InvalidViewport => BAD_VALUE, FrameError::Draw(_) => INTERNAL })?;
++        let mut frame = AbiFrame {
++            generation: self.store.generation(), revision: self.revision,
++            count: self.draw.quads().len() as u32, ..AbiFrame::default()
++        };
++        for (out, q) in frame.quads.iter_mut().zip(self.draw.quads()) { *out = (*q).into(); }
++        Ok(frame)
++    }
++}
++
++static BRIDGE: OnceLock<Mutex<Bridge>> = OnceLock::new();
++fn bridge() -> &'static Mutex<Bridge> { BRIDGE.get_or_init(|| Mutex::new(Bridge::new())) }
++fn boundary(f: impl FnOnce() -> u32) -> u32 {
++    catch_unwind(AssertUnwindSafe(f)).unwrap_or(INTERNAL)
++}
++fn pointer_ok<T>(p: *const T) -> bool {
++    !p.is_null() && (p as usize) % align_of::<T>() == 0
++}
++fn status<T>(result: Result<T, u32>) -> u32 { result.map_or_else(|e| e, |_| OK) }
++fn event_from_raw(event: u32) -> Result<Transition, u32> {
++    match event {
++        1 => Ok(Transition::BeginLoad), 2 => Ok(Transition::LoadSucceeded),
++        3 => Ok(Transition::LoadFailed), 4 => Ok(Transition::NewGame),
++        5 => Ok(Transition::MainMenu), 6 => Ok(Transition::Suspend), _ => Err(BAD_VALUE),
++    }
++}
++
++#[no_mangle]
++pub extern "C" fn mstya_abi_version() -> u32 { ABI_VERSION }
++
++/// # Safety
++/// `generation` must point to a writable aligned u64 for this call, exclusively
++/// accessible by the caller/this call. A null/misaligned pointer is rejected.
++#[no_mangle]
++pub unsafe extern "C" fn mstya_transition(abi: u32, event: u32, generation: *mut u64) -> u32 {
++    if abi != ABI_VERSION { return BAD_ABI; }
++    if !pointer_ok(generation) { return BAD_POINTER; }
++    // SAFETY: caller provides writable aligned storage; no reference retained.
++    unsafe { generation.write(0); }
++    boundary(|| {
++        let event = match event_from_raw(event) { Ok(e) => e, Err(e) => return e };
++        let mut b = match bridge().lock() { Ok(b) => b, Err(_) => return INTERNAL };
++        match b.transition(event) {
++            Ok(g) => { unsafe { generation.write(g); } OK }
++            Err(e) => e,
++        }
++    })
++}
++
++/// # Safety
++/// `snapshot` must point to a fully initialized readable AbiSnapshot, aligned
++/// and stable (not concurrently modified) until return. No pointer is retained.
++#[no_mangle]
++pub unsafe extern "C" fn mstya_publish(abi: u32, snapshot: *const AbiSnapshot, bytes: u32) -> u32 {
++    if abi != ABI_VERSION { return BAD_ABI; }
++    if bytes as usize != size_of::<AbiSnapshot>() { return BAD_SIZE; }
++    if !pointer_ok(snapshot) { return BAD_POINTER; }
++    boundary(|| {
++        // SAFETY: caller supplies readable, aligned, initialized storage.
++        let s = match Snapshot::try_from(unsafe { snapshot.read() }) { Ok(s) => s, Err(e) => return e };
++        let mut b = match bridge().lock() { Ok(b) => b, Err(_) => return INTERNAL };
++        status(b.publish(s))
++    })
++}
++
++/// # Safety
++/// `out` must point to writable aligned AbiFrame storage, with no concurrent
++/// access until return. It need not be initialized. No pointer is retained.
++#[no_mangle]
++pub unsafe extern "C" fn mstya_get_frame(abi: u32, width: u32, height: u32, out: *mut AbiFrame, bytes: u32) -> u32 {
++    if abi != ABI_VERSION { return BAD_ABI; }
++    if bytes as usize != size_of::<AbiFrame>() { return BAD_SIZE; }
++    if !pointer_ok(out) { return BAD_POINTER; }
++    // SAFETY: caller provides writable storage; clear even on busy/invalid state.
++    unsafe { out.write(AbiFrame::default()); }
++    boundary(|| {
++        let mut b = match bridge().try_lock() {
++            Ok(b) => b, Err(TryLockError::WouldBlock) => return BUSY,
++            Err(TryLockError::Poisoned(_)) => return INTERNAL,
++        };
++        match b.frame(width, height) {
++            Ok(f) => { unsafe { out.write(f); } OK }
++            Err(e) => e,
++        }
++    })
++}
++
++/// Advisory freshness check, not a lease; a transition can occur after return.
++/// Render only after OK from both get_frame and this check.
++#[no_mangle]
++pub extern "C" fn mstya_frame_is_current(abi: u32, generation: u64, revision: u64) -> u32 {
++    if abi != ABI_VERSION { return BAD_ABI; }
++    boundary(|| {
++        match bridge().try_lock() {
++            Ok(b) if b.store.generation() == generation && b.revision == revision => OK,
++            Ok(_) => STALE,
++            Err(TryLockError::WouldBlock) => BUSY,
++            Err(TryLockError::Poisoned(_)) => INTERNAL,
++        }
++    })
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    fn sample(generation: u64, sequence: u64) -> AbiSnapshot {
++        AbiSnapshot { generation, sequence, health: 75., health_max: 100., magicka: 100.,
++            magicka_max: 100., stamina: 50., stamina_max: 100., flags: ALIVE | IN_COMBAT, reserved: 0 }
++    }
++    #[test]
++    fn local_bridge_rejects_bad_updates_without_revision_change() {
++        let mut b = Bridge::new();
++        let g = b.transition(Transition::NewGame).unwrap();
++        b.publish(sample(g, 1).try_into().unwrap()).unwrap();
++        let r = b.revision;
++        assert_eq!(b.publish(sample(g, 1).try_into().unwrap()), Err(OUT_OF_ORDER));
++        let mut invalid = sample(g, 2);
++        invalid.health_max = f32::NAN;
++        assert_eq!(b.publish(invalid.try_into().unwrap()), Err(INVALID_VITALS));
++        assert_eq!(b.revision, r);
++        assert_eq!(b.frame(1920, 1080).unwrap().count, 9);
++        let mut invalid_flags = sample(g, 2);
++        invalid_flags.flags |= 128;
++        assert_eq!(Snapshot::try_from(invalid_flags), Err(BAD_VALUE));
++    }
++    #[test]
++    fn exported_abi_lifecycle_and_contention() {
++        let abi = mstya_abi_version();
++        let mut g = 0;
++        let mut f = AbiFrame::default();
++        let sz = size_of::<AbiSnapshot>() as u32;
++        let fsz = size_of::<AbiFrame>() as u32;
++        // SAFETY: all non-null pointers below refer to live, aligned local values;
++        // null pointers intentionally exercise validation before dereference.
++        unsafe {
++            assert_eq!(mstya_transition(abi + 1, 4, &mut g), BAD_ABI);
++            assert_eq!(mstya_transition(abi, 4, std::ptr::null_mut()), BAD_POINTER);
++            assert_eq!(mstya_transition(abi, 4, &mut g), OK);
++            assert_eq!(mstya_publish(abi, &sample(g, 1), sz - 1), BAD_SIZE);
++            assert_eq!(mstya_publish(abi, std::ptr::null(), sz), BAD_POINTER);
++            assert_eq!(mstya_publish(abi, &sample(g, 1), sz), OK);
++            assert_eq!(mstya_get_frame(abi, 1920, 1080, &mut f, fsz), OK);
++            assert_eq!(f.count, 9);
++            let token = (f.generation, f.revision);
++            assert_eq!(mstya_frame_is_current(abi, token.0, token.1), OK);
++            // Deliberately hold the producer mutex: render must skip, not block.
++            let guard = bridge().lock().unwrap();
++            assert_eq!(mstya_get_frame(abi, 1920, 1080, &mut f, fsz), BUSY);
++            assert_eq!(f.count, 0);
++            assert_eq!(mstya_frame_is_current(abi, token.0, token.1), BUSY);
++            drop(guard);
++            let old = g;
++            assert_eq!(mstya_transition(abi, 1, &mut g), OK);
++            assert_eq!(mstya_frame_is_current(abi, token.0, token.1), STALE);
++            assert_eq!(mstya_get_frame(abi, 1920, 1080, &mut f, fsz), OK);
++            assert_eq!(f.count, 0);
++            assert_eq!(mstya_publish(abi, &sample(old, 2), sz), WRONG_PHASE);
++            assert_eq!(mstya_transition(abi, 2, &mut g), OK);
++            assert_eq!(mstya_publish(abi, &sample(old, 2), sz), WRONG_GENERATION);
++            assert_eq!(mstya_publish(abi, &sample(g, 1), sz), OK);
++            assert_eq!(mstya_get_frame(abi, 0, 1080, &mut f, fsz), BAD_VALUE);
++            assert_eq!(f.count, 0);
++            let mut dead = sample(g, 2); dead.flags = 0;
++            assert_eq!(mstya_publish(abi, &dead, sz), OK);
++            assert_eq!(mstya_get_frame(abi, 1920, 1080, &mut f, fsz), OK);
++            assert_eq!(f.count, 0);
++        }
++    }
++}
+diff --git a/docs/architecture.md b/docs/architecture.md
+index 17db9b4..28776f8 100644
+--- a/docs/architecture.md
++++ b/docs/architecture.md
+@@ -4,7 +4,7 @@ Target: Skyrim AE 1.7.104, keyboard and mouse first, independent native DX11 ren
+ 
+ `mstya-core` owns game-independent data and lifecycle; `mstya-layout` calculates stable viewport-relative geometry; `mstya-render-api` owns bounded backend-neutral draw commands; `mstya-widgets` maps snapshots to commands. All forbid unsafe code. `mstya-preview` writes SVG from these exact commands. No game pointers are retained.
+ 
+-Next milestone: C ABI with fixed-width types, repr(C), version/size checks and explicit ownership; no Rust references, Rust enum layout or C++ exceptions across ABI. Catch unwinding at exported boundaries where applicable; no guarantee against native faults. C++ bridge is sole CommonLib/RE consumer. Publish owned data from verified game thread; synchronize or copy into a bounded mailbox before render thread reads it. Current store is single-writer and not yet a thread-safe mailbox. On preload/menu/device loss: invalidate pending draw data; renderer also checks generation before presenting. LoadSucceeded moves to AwaitingSnapshot, not Active. Use actual fresh game state as readiness condition; no arbitrary delay is a safety proof.
++ABI milestone: implemented in `mstya-ffi` with fixed-width repr(C) structs, version/size checks, process-lifetime singleton, explicit pointer contract and bounded copied frames. One mutex serializes producer updates; render reads use try_lock. See `docs/ffi-v1.md` for limits and caller obligations. C++ bridge remains the sole CommonLib/RE consumer. Publish owned data from verified game thread. On preload/menu/device loss invalidate pending draw data; check freshness before submitting. That check is advisory, not a lease; actual engine/render coordination is still needed. LoadSucceeded moves to AwaitingSnapshot, not Active. Use actual fresh game state as readiness condition; no arbitrary delay is a safety proof.
+ 
+ DX11 milestone: verify runtime and hook sites; borrow live device/context via explicit COM ownership; validate device/swapchain, preserve/restore modified pipeline state, bounded dynamic vertex data, precompiled HLSL, handle resize/device loss, skip unsupported contexts. Fail closed (hide HUD); never claim that a native fault is recoverable. Keep vanilla HUD visible during initial overlay tests; avoid double HUD only after opt-in replacement works. Independent renderer does not mean independent process/device: ENB/ReShade/other hooks can still conflict.
+ 
+diff --git a/docs/ffi-v1.md b/docs/ffi-v1.md
+new file mode 100644
+index 0000000..6c42839
+--- /dev/null
++++ b/docs/ffi-v1.md
+@@ -0,0 +1,61 @@
++# MSTYA 0.0.2 / ABI v1
++
++The library is a process-lifetime singleton, intended for static linking into a
++future C++ SKSE DLL. No handles, callbacks, allocation/free API, RE objects or Rust
++references cross the boundary. `mstya-ffi` is the only package with unsafe code.
++Linux and Windows x86-64 are the intended ABI targets. Windows linking is not part
++of this milestone. The header in `include/mstya/ffi.h` is the C/C++ contract.
++
++## Producer / consumer
++
++A single game-thread producer calls `mstya_transition` and `mstya_publish`. The
++transition returns a **new** generation every time (including LoadSucceeded).
++The first valid snapshot of that generation activates HUD, not the load event.
++Increment sequence monotonically inside the generation. The game bridge must
++associate the generation with the actual capture, never retag delayed old data.
++For new game use NEW_GAME; for load use BEGIN_LOAD then LOAD_SUCCEEDED or
++LOAD_FAILED; on menu or uncertain engine state use MAIN_MENU or SUSPEND.
++
++One mutex serializes the state and a reusable bounded DrawList. There is no
++unbounded queue. Producer calls may block briefly; render calls use try_lock
++and return BUSY instead of waiting for the producer. Initialization and mutex
++operations are not hard-real-time guarantees. Frame generation is small and
++bounded (256 quads, currently at most nine). The renderer owns the returned
++fixed-size frame copy, and must never reuse it on a non-OK result.
++
++`mstya_frame_is_current` compares generation AND revision (revision advances on
++accepted publishes or transitions). Check immediately before draw submission;
++STALE/BUSY/any failure => skip. This is advisory, **not an atomic lease** across
++GPU submission. A transition after the check can race with submission. Before
++in-game integration, coordinate render lifecycle/transition ordering with actual
++engine callbacks; never claim this check alone guarantees no stale visual frame.
++A copied frame contains only value data, so it cannot dereference a dead game object.
++Revision invalidation on every publish is deliberately conservative; evaluate
++skip frequency once actual engine capture cadence is known.
++
++## Validation and failures
++
++ABI version and exact byte size are checked before using structs. All flags
++outside the defined mask and nonzero reserved fields are rejected. Core checks
++phase, generation, monotonic sequence and finite vitals with positive maxima.
++Invalid updates leave the last accepted snapshot intact; an engine bridge that
++cannot capture valid data must explicitly SUSPEND rather than repeatedly submit
++bad data. A dead snapshot hides HUD. Wrong ABI/size/pointer returns before writing;
++with valid output arguments get_frame clears output even on BUSY or failure.
++Always use the return status, not the output contents alone.
++
++Caller must supply valid aligned memory of the full size, initialized for input,
++exclusive for output and live until return. Null/alignment checks cannot prove a
++native pointer is valid. Rust copies inputs/outputs and retains no foreign pointer.
++Panics that unwind are caught at exports; poisoned mutex fails closed until process
++restart. Panic=abort, OOM, access violations and other native faults are not caught.
++No unload or singleton reset is supported; join/quiesce callers before DLL unload.
++
++## Build and tests on Linux
++
++`cargo test --workspace --offline` tests core and FFI logic, including deterministic
++mutex contention. `bash scripts/test-ffi-linux.sh` additionally builds a native C++20
++client against the actual Rust static library, validates struct layout and runs
++300 simulated reloads with 6000 publishes and a concurrent frame reader.
++No Skyrim headers or external Cargo packages are needed. Do not deploy to game:
++this is not an SKSE plugin and contains no DX11 renderer yet.
+diff --git a/include/mstya/ffi.h b/include/mstya/ffi.h
+new file mode 100644
+index 0000000..518ada4
+--- /dev/null
++++ b/include/mstya/ffi.h
+@@ -0,0 +1,79 @@
++#ifndef MSTYA_FFI_H
++#define MSTYA_FFI_H
++#include <stddef.h>
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/* Constants only; the ABI uses fixed-width integers, never enum types. */
++enum {
++    MSTYA_ABI_VERSION = 1,
++    MSTYA_MAX_QUADS = 256,
++    MSTYA_OK = 0, MSTYA_BAD_ABI = 1, MSTYA_BAD_POINTER = 2,
++    MSTYA_BAD_SIZE = 3, MSTYA_BAD_VALUE = 4, MSTYA_WRONG_PHASE = 5,
++    MSTYA_WRONG_GENERATION = 6, MSTYA_OUT_OF_ORDER = 7,
++    MSTYA_INVALID_VITALS = 8, MSTYA_BUSY = 9, MSTYA_INTERNAL = 10,
++    MSTYA_STALE = 11, MSTYA_EXHAUSTED = 12
++};
++enum {
++    MSTYA_BEGIN_LOAD = 1, MSTYA_LOAD_SUCCEEDED = 2, MSTYA_LOAD_FAILED = 3,
++    MSTYA_NEW_GAME = 4, MSTYA_MAIN_MENU = 5, MSTYA_SUSPEND = 6
++};
++enum { MSTYA_ALIVE = 1, MSTYA_IN_COMBAT = 2, MSTYA_SNEAKING = 4 };
++
++typedef struct MstyaSnapshot {
++    uint64_t generation, sequence;
++    float health, health_max, magicka, magicka_max, stamina, stamina_max;
++    uint32_t flags, reserved;
++} MstyaSnapshot;
++
++typedef struct MstyaQuad {
++    float x, y, width, height;
++    uint8_t rgba[4]; /* straight alpha, sRGB-style color bytes; not premultiplied */
++} MstyaQuad;
++
++typedef struct MstyaFrame {
++    uint64_t generation, revision;
++    uint32_t count, reserved;
++    MstyaQuad quads[MSTYA_MAX_QUADS];
++} MstyaFrame;
++
++/* Process-lifetime singleton. Call from initialized native threads only.
++ * All pointer arguments must reference aligned, live, correctly sized memory.
++ * Inputs may not be modified; outputs must have exclusive access until return.
++ * No foreign pointers are retained. Null/misalignment checks do not validate
++ * arbitrary non-null addresses. No exceptions may cross this interface.
++ * Only OK permits using output data. No callback/reentry is supported. */
++uint32_t mstya_abi_version(void);
++uint32_t mstya_transition(uint32_t abi, uint32_t event, uint64_t* generation);
++uint32_t mstya_publish(uint32_t abi, const MstyaSnapshot* snapshot, uint32_t bytes);
++uint32_t mstya_get_frame(uint32_t abi, uint32_t width, uint32_t height,
++                         MstyaFrame* out, uint32_t bytes);
++/* Advisory check only, not a synchronization lease across draw submission. */
++uint32_t mstya_frame_is_current(uint32_t abi, uint64_t generation, uint64_t revision);
++
++#ifdef __cplusplus
++}
++#define MSTYA_STATIC_ASSERT(c, m) static_assert(c, m)
++#define MSTYA_ALIGNOF(t) alignof(t)
++#else
++#define MSTYA_STATIC_ASSERT(c, m) _Static_assert(c, m)
++#define MSTYA_ALIGNOF(t) _Alignof(t)
++#endif
++MSTYA_STATIC_ASSERT(sizeof(void*) == 8, "64-bit ABI required");
++MSTYA_STATIC_ASSERT(sizeof(float) == 4, "32-bit float required");
++MSTYA_STATIC_ASSERT(sizeof(MstyaSnapshot) == 48, "snapshot ABI size");
++MSTYA_STATIC_ASSERT(MSTYA_ALIGNOF(MstyaSnapshot) == 8, "snapshot ABI alignment");
++MSTYA_STATIC_ASSERT(offsetof(MstyaSnapshot, health) == 16, "snapshot ABI offset");
++MSTYA_STATIC_ASSERT(offsetof(MstyaSnapshot, flags) == 40, "snapshot ABI offset");
++MSTYA_STATIC_ASSERT(sizeof(MstyaQuad) == 20, "quad ABI size");
++MSTYA_STATIC_ASSERT(MSTYA_ALIGNOF(MstyaQuad) == 4, "quad ABI alignment");
++MSTYA_STATIC_ASSERT(offsetof(MstyaQuad, rgba) == 16, "quad ABI offset");
++MSTYA_STATIC_ASSERT(sizeof(MstyaFrame) == 5144, "frame ABI size");
++MSTYA_STATIC_ASSERT(MSTYA_ALIGNOF(MstyaFrame) == 8, "frame ABI alignment");
++MSTYA_STATIC_ASSERT(offsetof(MstyaFrame, quads) == 24, "frame ABI offset");
++#undef MSTYA_STATIC_ASSERT
++#undef MSTYA_ALIGNOF
++#endif
+diff --git a/scripts/test-ffi-linux.sh b/scripts/test-ffi-linux.sh
+new file mode 100755
+index 0000000..9142a35
+--- /dev/null
++++ b/scripts/test-ffi-linux.sh
+@@ -0,0 +1,13 @@
++#!/usr/bin/env bash
++set -euo pipefail
++cd "$(dirname "${BASH_SOURCE[0]}")/.."
++# Use an explicit directory so Cargo configuration cannot redirect the library.
++export CARGO_TARGET_DIR="$PWD/target"
++cargo test --workspace --offline
++cargo build --offline -p mstya-ffi
++mkdir -p target/ffi-smoke
++# Linux Rust staticlib system dependencies. CXX can select g++ or clang++.
++"${CXX:-c++}" -std=c++20 -O2 -Wall -Wextra -Werror -pthread \
++    -Iinclude tests/ffi_smoke.cpp target/debug/libmstya_ffi.a \
++    -ldl -lm -lrt -lutil -o target/ffi-smoke/ffi_smoke
++target/ffi-smoke/ffi_smoke
+diff --git a/tests/ffi_smoke.cpp b/tests/ffi_smoke.cpp
+new file mode 100644
+index 0000000..e7e7f8a
+--- /dev/null
++++ b/tests/ffi_smoke.cpp
+@@ -0,0 +1,105 @@
++#include "mstya/ffi.h"
++#include <atomic>
++#include <cmath>
++#include <cstdlib>
++#include <iostream>
++#include <limits>
++#include <thread>
++
++#define CHECK(expr) do { if (!(expr)) { std::cerr << "FAIL line " << __LINE__ << ": " << #expr << '\n'; std::abort(); } } while (false)
++
++constexpr uint32_t abi = MSTYA_ABI_VERSION;
++static MstyaSnapshot sample(uint64_t generation, uint64_t sequence) {
++    return {generation, sequence, 75.0f, 100.0f, 100.0f, 100.0f,
++            50.0f, 100.0f, MSTYA_ALIVE | MSTYA_IN_COMBAT, 0};
++}
++static uint64_t transition(uint32_t event) {
++    uint64_t generation = 0;
++    CHECK(mstya_transition(abi, event, &generation) == MSTYA_OK);
++    CHECK(generation != 0);
++    return generation;
++}
++static uint32_t publish(const MstyaSnapshot& s) {
++    return mstya_publish(abi, &s, sizeof(s));
++}
++static uint32_t frame(MstyaFrame& f) {
++    return mstya_get_frame(abi, 1920, 1080, &f, sizeof(f));
++}
++int main() {
++    CHECK(mstya_abi_version() == abi);
++    MstyaFrame f{};
++    CHECK(frame(f) == MSTYA_OK && f.count == 0);
++    uint64_t g = transition(MSTYA_NEW_GAME);
++    CHECK(frame(f) == MSTYA_OK && f.count == 0);
++    auto s = sample(g, 1);
++    CHECK(mstya_publish(abi + 1, &s, sizeof(s)) == MSTYA_BAD_ABI);
++    CHECK(mstya_publish(abi, &s, sizeof(s) - 1) == MSTYA_BAD_SIZE);
++    CHECK(mstya_publish(abi, nullptr, sizeof(s)) == MSTYA_BAD_POINTER);
++    CHECK(publish(s) == MSTYA_OK);
++    CHECK(publish(s) == MSTYA_OUT_OF_ORDER);
++    CHECK(frame(f) == MSTYA_OK && f.count == 9);
++    CHECK(f.generation == g && f.revision != 0);
++    CHECK(mstya_frame_is_current(abi, f.generation, f.revision) == MSTYA_OK);
++    CHECK(f.quads[2].rgba[0] == 61 && f.quads[2].rgba[3] == 245);
++    auto invalid = sample(g, 2);
++    invalid.health_max = std::numeric_limits<float>::quiet_NaN();
++    CHECK(publish(invalid) == MSTYA_INVALID_VITALS);
++    invalid = sample(g, 2); invalid.reserved = 1;
++    CHECK(publish(invalid) == MSTYA_BAD_VALUE);
++    invalid = sample(g, 2); invalid.flags |= 128;
++    CHECK(publish(invalid) == MSTYA_BAD_VALUE);
++    CHECK(mstya_frame_is_current(abi, f.generation, f.revision) == MSTYA_OK);
++    const auto old = f.generation, revision = f.revision;
++    transition(MSTYA_BEGIN_LOAD);
++    CHECK(mstya_frame_is_current(abi, old, revision) == MSTYA_STALE);
++    CHECK(frame(f) == MSTYA_OK && f.count == 0);
++    CHECK(publish(sample(old, 2)) == MSTYA_WRONG_PHASE);
++    g = transition(MSTYA_LOAD_SUCCEEDED);
++    CHECK(frame(f) == MSTYA_OK && f.count == 0);
++    CHECK(publish(sample(old, 2)) == MSTYA_WRONG_GENERATION);
++    CHECK(publish(sample(g, 1)) == MSTYA_OK);
++    CHECK(frame(f) == MSTYA_OK && f.count == 9);
++    CHECK(mstya_get_frame(abi, 0, 1080, &f, sizeof(f)) == MSTYA_BAD_VALUE);
++    CHECK(f.count == 0);
++    s = sample(g, 2); s.flags = 0;
++    CHECK(publish(s) == MSTYA_OK);
++    CHECK(frame(f) == MSTYA_OK && f.count == 0);
++    transition(MSTYA_BEGIN_LOAD); transition(MSTYA_LOAD_FAILED);
++    CHECK(frame(f) == MSTYA_OK && f.count == 0);
++    // Concurrent producer and consumer; no assumption about scheduling order.
++    std::atomic<bool> start{false};
++    std::atomic<bool> done{false};
++    std::thread producer([&] {
++        while (!start.load(std::memory_order_acquire)) { std::this_thread::yield(); }
++        for (int reload = 0; reload < 300; ++reload) {
++            transition(MSTYA_BEGIN_LOAD);
++            auto generation = transition(MSTYA_LOAD_SUCCEEDED);
++            for (uint64_t seq = 1; seq <= 20; ++seq) {
++                CHECK(publish(sample(generation, seq)) == MSTYA_OK);
++            }
++        }
++        transition(MSTYA_MAIN_MENU);
++        done.store(true, std::memory_order_release);
++    });
++    uint64_t reads = 0, busy = 0;
++    start.store(true, std::memory_order_release);
++    do {
++        auto rc = frame(f);
++        if (rc == MSTYA_BUSY) { ++busy; CHECK(f.count == 0); continue; }
++        CHECK(rc == MSTYA_OK);
++        ++reads;
++        CHECK(f.count == 0 || f.count == 9);
++        for (uint32_t i = 0; i < f.count; ++i) {
++            auto q = f.quads[i];
++            CHECK(std::isfinite(q.x) && std::isfinite(q.y));
++            CHECK(q.width > 0 && q.height > 0);
++            CHECK(q.x >= 0 && q.y >= 0 && q.x + q.width <= 1920 && q.y + q.height <= 1080);
++        }
++        rc = mstya_frame_is_current(abi, f.generation, f.revision);
++        CHECK(rc == MSTYA_OK || rc == MSTYA_STALE || rc == MSTYA_BUSY);
++        std::this_thread::yield();
++    } while (!done.load(std::memory_order_acquire));
++    producer.join();
++    CHECK(frame(f) == MSTYA_OK && f.count == 0);
++    std::cout << "MSTYA FFI smoke PASS; reads=" << reads << ", busy=" << busy << '\n';
++}
