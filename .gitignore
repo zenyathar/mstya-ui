@@ -24,3 +24,4 @@ CMakeUserPresets.json
 # Local environment
 .env
 .cache/
+/graphics/target/

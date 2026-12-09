@@ -1,7 +1,9 @@
 //! All COM objects are owned here, on the preview's UI/render thread.
-//! No external context, game hooks, or pipeline save/restore in this milestone.
+//! No game hooks: borrowed-context rendering is isolated in the overlay module.
+mod overlay;
 use crate::mesh::{Mesh, MeshError, Vertex, MAX_VERTICES};
 use mstya_ffi::AbiFrame;
+pub use overlay::{run_overlay_self_test, OverlayRenderer};
 use std::{
     marker::PhantomData,
     mem::{size_of, zeroed},
