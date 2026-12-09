@@ -1,8 +1,8 @@
 [workspace]
 resolver = "2"
-members = ["crates/mstya-core", "crates/mstya-render-api", "crates/mstya-layout", "crates/mstya-widgets", "tools/preview"]
+members = ["crates/mstya-core", "crates/mstya-render-api", "crates/mstya-layout", "crates/mstya-widgets", "tools/preview", "crates/mstya-ffi"]
 
 [workspace.package]
-version = "0.0.1"
+version = "0.0.2"
 edition = "2021"
 rust-version = "1.75"
