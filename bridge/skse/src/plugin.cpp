@@ -1,6 +1,11 @@
 #include "RE/Skyrim.h"
 #include "SKSE/SKSE.h"
 #include "session.hpp"
+#include "present.hpp"
+#include "freshness.hpp"
+#include <chrono>
+#include <filesystem>
+#include <atomic>
 #include <mutex>
 #include <optional>
 #include <string_view>
@@ -11,9 +16,53 @@ using Message = SKSE::MessagingInterface;
 using mstya::Session;
 std::mutex gate;
 Session session;
-void request_capture();
+mstya::Freshness freshness;
+bool experimental_present = false; // set once before listener registration
+std::atomic<std::uint64_t> last_log{0};
+std::uint64_t clock_ms() noexcept {
+    return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+std::uint32_t draw_visible() noexcept { return freshness.visible(clock_ms()) ? 1u : 0u; }
+// Compile against the pinned headers, not hardcoded RendererData offsets.
+// This helper is called only from the game-task capture path.
+template<class R> void* game_swapchain() {
+    if constexpr (requires { R::GetRendererData()->renderWindows[0].swapChain; }) {
+        auto* data = R::GetRendererData();
+        return data ? reinterpret_cast<void*>(data->renderWindows[0].swapChain) : nullptr;
+    } else if constexpr (requires { R::GetRendererData().renderWindows[0].swapChain; }) {
+        return reinterpret_cast<void*>(R::GetRendererData().renderWindows[0].swapChain);
+    } else if constexpr (requires { R::GetSingleton()->GetRuntimeData().renderWindows[0].swapChain; }) {
+        auto* r = R::GetSingleton();
+        return r ? reinterpret_cast<void*>(r->GetRuntimeData().renderWindows[0].swapChain) : nullptr;
+    } else if constexpr (requires { R::GetSingleton()->data.renderWindows[0].swapChain; }) {
+        auto* r = R::GetSingleton();
+        return r ? reinterpret_cast<void*>(r->data.renderWindows[0].swapChain) : nullptr;
+    } else if constexpr (requires { R::GetCurrentRenderWindow()->swapChain; }) {
+        auto* window = R::GetCurrentRenderWindow();
+        return window ? reinterpret_cast<void*>(window->swapChain) : nullptr;
+    } else {
+        // Fail closed on an unfamiliar CommonLib API.
+        return nullptr;
+    }
+}
+void request_capture(bool nonblocking = false);
 void capture_task();
 void install_menu_sink();
+// Render thread queues work; all RE reads stay in capture_task.
+void present_tick() noexcept {
+    try { if (freshness.due(clock_ms())) request_capture(true); }
+    catch (...) { freshness.hide(); }
+}
+void observe_renderer() {
+    if (!experimental_present) return;
+    const int status = mstya::present::observe(game_swapchain<RE::BSGraphics::Renderer>(), present_tick, draw_visible);
+    static int logged = -1;
+    if (status != logged) {
+        logged = status;
+        SKSE::log::info("Present installation status={} (0 waiting, 1 installed, 2 disabled, 3 changed chain)", status);
+    }
+}
 
 // Read-only game access. Called only by SKSE's game-task queue, never by
 // a background worker, DX11 callback or the SKSE load notification itself.
@@ -39,6 +88,7 @@ std::optional<MstyaSnapshot> read_player()
 
 std::uint32_t transition_locked(std::uint32_t event, const char* reason)
 {
+    freshness.hide();
     const auto rc = session.transition(event);
     SKSE::log::info("lifecycle {} event={} generation={} status={}", reason, event, session.generation(), rc);
     return rc;
@@ -57,9 +107,10 @@ public:
         if (!ev) return RE::BSEventNotifyControl::kContinue;
         try {
             const std::string_view name = ev->menuName;
+            if (ev->opening && name != "HUD Menu") freshness.hide();
             if (ev->opening && name == "Main Menu") {
                 transition(MSTYA_MAIN_MENU, "MainMenu opened");
-            } else if (!ev->opening || name == "HUD Menu") {
+            } else {
                 request_capture();
             }
         } catch (const std::exception& e) {
@@ -97,8 +148,11 @@ void capture_task()
         auto* ui = RE::UI::GetSingleton();
         // A successful load notification is not sufficient proof of readiness.
         if (!ui || ui->IsMenuOpen("Main Menu") || ui->IsMenuOpen("Loading Menu") ||
-            ui->IsMenuOpen("RaceSex Menu") || !ui->IsMenuOpen("HUD Menu") || ui->GameIsPaused()) {
-            SKSE::log::debug("capture postponed: game/UI not ready");
+            ui->IsMenuOpen("RaceSex Menu") || !ui->IsMenuOpen("HUD Menu") || ui->GameIsPaused() ||
+            ui->IsMenuOpen("Console") || ui->IsMenuOpen("InventoryMenu") || ui->IsMenuOpen("MagicMenu") ||
+            ui->IsMenuOpen("MapMenu") || ui->IsMenuOpen("Journal Menu") || ui->IsMenuOpen("ContainerMenu") ||
+            ui->IsMenuOpen("BarterMenu") || ui->IsMenuOpen("Crafting Menu") || ui->IsMenuOpen("TweenMenu")) {
+            freshness.hide();
             return; // A later menu event can request another capture.
         }
         {
@@ -108,22 +162,34 @@ void capture_task()
         // No engine calls while holding our mutex. This is only a generation
         // guard, not a proof of engine lifetime if Skyrim changes threading.
         const auto snapshot = read_player();
+        observe_renderer();
         std::scoped_lock lock(gate);
         if (!session.current(*ticket)) return; // never retag already-read data
         if (!snapshot) {
-            transition_locked(MSTYA_SUSPEND, "player/owner/cell unavailable");
+            freshness.hide(); // transient; keep session ready for later capture
             return;
         }
         const auto rc = session.publish(*ticket, *snapshot);
         if (rc != MSTYA_OK) {
+            freshness.hide();
             SKSE::log::error("publish rejected status={} generation={}", rc, session.generation());
             return;
         }
+        const auto now = clock_ms();
+        if (snapshot->flags & MSTYA_ALIVE) freshness.publish(now);
+        else freshness.hide();
+        // Avoid per-frame logging and unnecessary duplicate frame construction.
+        const auto last = last_log.load();
+        if (last && now >= last && now - last < 5000) return;
+        last_log.store(now);
         MstyaFrame f{};
         const auto frame_rc = mstya_get_frame(MSTYA_ABI_VERSION, 1920, 1080, &f, sizeof(f));
         SKSE::log::info("snapshot gen={} HP={:.2f}/{:.2f} MP={:.2f}/{:.2f} ST={:.2f}/{:.2f} flags={} frame_status={} quads={} rev={}",
             ticket->generation, snapshot->health, snapshot->health_max, snapshot->magicka, snapshot->magicka_max,
             snapshot->stamina, snapshot->stamina_max, snapshot->flags, frame_rc, f.count, f.revision);
+        const auto stats = mstya::present::stats();
+        SKSE::log::info("Present QA presents={} draws={} skips={} errors={} last_error={} hresult=0x{:08X} thread={} switches={} overlaps={}",
+            stats.presents, stats.draws, stats.skips, stats.errors, stats.last_error, static_cast<std::uint32_t>(stats.render_hresult), stats.thread_id, stats.thread_switches, stats.overlaps);
     } catch (const std::exception& e) {
         SKSE::log::error("capture exception: {}", e.what());
         std::scoped_lock lock(gate);
@@ -135,12 +201,14 @@ void capture_task()
     }
 }
 
-void request_capture()
+void request_capture(bool nonblocking)
 {
     const auto* tasks = SKSE::GetTaskInterface();
     if (!tasks) return;
     {
-        std::scoped_lock lock(gate);
+        std::unique_lock lock(gate, std::defer_lock);
+        if (nonblocking) { if (!lock.try_lock()) return; }
+        else lock.lock();
         if (!session.request()) return;
     }
     try {
@@ -203,11 +271,14 @@ SKSEPluginLoad(const SKSE::LoadInterface* skse)
     if (!skse || skse->IsEditor() || skse->RuntimeVersion() != SKSE::RUNTIME_SSE_1_7_104)
         return false;
     SKSE::Init(skse, {.log = true, .logLevel = spdlog::level::debug, .logName = "MSTYAUI"});
-    SKSE::log::info("MSTYA UI 0.0.4-alpha.2; diagnostic bridge, no hooks, no renderer");
+    SKSE::log::info("MSTYA UI 0.0.4-alpha.3 First Blood (reload-fix.1)");
     if (mstya_abi_version() != MSTYA_ABI_VERSION) {
         SKSE::log::error("Rust ABI mismatch");
         return false;
     }
+    std::error_code ec;
+    experimental_present = std::filesystem::is_regular_file("Data/SKSE/Plugins/MSTYAUI.enable-present", ec);
+    SKSE::log::info("Experimental Present hook: {} (file flag; restart to change)", experimental_present ? "ON" : "OFF");
     const auto* messages = SKSE::GetMessagingInterface();
     if (!messages || !SKSE::GetTaskInterface() || !messages->RegisterListener(on_message)) {
         SKSE::log::error("required SKSE interfaces unavailable");

@@ -2,7 +2,7 @@
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 root="$PWD"
-: "${COMMONLIB_ROOT:=$HOME/Projects/skse-dev/CommonLibSSE-NG-mstya-v7.5.4}"
+: "${COMMONLIB_ROOT:=$HOME/Projects/MSTYA/CommonLibSSE-NG-mstya-v7.5.4}"
 : "${XWIN_SYSROOT:=$HOME/xwin-out}"
 : "${MSTYA_DEPS_PREFIX:=$HOME/Projects/skse-dev/cno-reload-fix/build-linux/vcpkg_installed/x64-windows-clangcl}"
 : "${MSTYA_BUILD_DIR:=$root/build-skse}"
@@ -31,19 +31,19 @@ export CARGO_TARGET_DIR="$MSTYA_BUILD_DIR/rust-target"
 unset CARGO_ENCODED_RUSTFLAGS
 export RUSTFLAGS='-C target-feature=-crt-static -C debuginfo=1'
 export CARGO_TERM_COLOR=never
-cargo rustc --offline --release --target x86_64-pc-windows-msvc \
-    -p mstya-ffi --lib -- --print=native-static-libs 2>&1 | tee "$MSTYA_BUILD_DIR/rust-build.log"
-rustlib="$CARGO_TARGET_DIR/x86_64-pc-windows-msvc/release/mstya_ffi.lib"
+cargo rustc --offline --release --manifest-path graphics/Cargo.toml --target x86_64-pc-windows-msvc \
+    -p mstya-render-dx11 --lib -- --print=native-static-libs 2>&1 | tee "$MSTYA_BUILD_DIR/rust-graphics-build.log"
+rustlib="$CARGO_TARGET_DIR/x86_64-pc-windows-msvc/release/mstya_render_dx11.lib"
 [[ -f "$rustlib" ]] || { echo "Missing Rust staticlib: $rustlib" >&2; exit 1; }
-libs="$(sed -n 's/^.*native-static-libs: //p' "$MSTYA_BUILD_DIR/rust-build.log" | tail -n 1)"
+libs="$(sed -n 's/^.*native-static-libs: //p' "$MSTYA_BUILD_DIR/rust-graphics-build.log" | tail -n 1)"
 if [[ -z "$libs" ]]; then
     # Cargo can omit compiler notes on a cache hit. Reuse only the list from
     # an earlier invocation with the same compiler and flags in this build tree.
-    [[ -f "$MSTYA_BUILD_DIR/rust-native-libs.txt" && -f "$MSTYA_BUILD_DIR/rust-version.txt" ]] &&
-      [[ "$(cat "$MSTYA_BUILD_DIR/rust-version.txt")" == "$(rustc -Vv)" ]] || {
+    [[ -f "$MSTYA_BUILD_DIR/rust-graphics-native-libs.txt" && -f "$MSTYA_BUILD_DIR/rust-graphics-version.txt" ]] &&
+      [[ "$(cat "$MSTYA_BUILD_DIR/rust-graphics-version.txt")" == "$(rustc -Vv)" ]] || {
         echo 'No native-static-libs output: use a fresh MSTYA_BUILD_DIR.' >&2; exit 1;
     }
-    libs="$(cat "$MSTYA_BUILD_DIR/rust-native-libs.txt")"
+    libs="$(cat "$MSTYA_BUILD_DIR/rust-graphics-native-libs.txt")"
 fi
 read -r -a libarray <<< "$libs"
 for lib in "${libarray[@]}"; do
@@ -53,8 +53,8 @@ for lib in "${libarray[@]}"; do
     fi
     [[ "$lib" =~ ^[A-Za-z0-9_.-]+\.lib$ ]] || { echo "Unexpected rustc link argument: $lib" >&2; exit 1; }
 done
-printf '%s\n' "$libs" > "$MSTYA_BUILD_DIR/rust-native-libs.txt"
-rustc -Vv > "$MSTYA_BUILD_DIR/rust-version.txt"
+printf '%s\n' "$libs" > "$MSTYA_BUILD_DIR/rust-graphics-native-libs.txt"
+rustc -Vv > "$MSTYA_BUILD_DIR/rust-graphics-version.txt"
 native_libs="$(IFS=';'; echo "${libarray[*]}")"
 # Reuse only dependency libraries from the CNO prefix; no CommonLib headers/lib
 # are obtained through find_package. CommonLib is built from its pinned source.
@@ -68,9 +68,9 @@ cmake -S bridge/skse -B "$MSTYA_BUILD_DIR" -G Ninja \
     -DMSTYA_COMMONLIB_ROOT="$COMMONLIB_ROOT" \
     -DMSTYA_RUST_LIB="$rustlib" \
     -DMSTYA_RUST_NATIVE_LIBS="$native_libs" 2>&1 | tee "$MSTYA_BUILD_DIR/configure.log"
-cmake --build "$MSTYA_BUILD_DIR" --target mstya-session-test --parallel "$JOBS" 2>&1 | tee "$MSTYA_BUILD_DIR/session-build.log"
+cmake --build "$MSTYA_BUILD_DIR" --target mstya-session-test mstya-present-test --parallel "$JOBS" 2>&1 | tee "$MSTYA_BUILD_DIR/session-build.log"
 if [[ "${1:-}" == --smoke-only ]]; then
-    echo "Built $MSTYA_BUILD_DIR/mstya-session-test.exe; run it with Wine before the full build."
+    echo "Built session and Present smoke tests in $MSTYA_BUILD_DIR; run both with Wine before the full build."
     exit 0
 fi
 cmake --build "$MSTYA_BUILD_DIR" --target MSTYAUI --parallel "$JOBS" 2>&1 | tee "$MSTYA_BUILD_DIR/plugin-build.log"

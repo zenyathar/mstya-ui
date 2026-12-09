@@ -12,6 +12,8 @@ pub struct OverlayRenderer {
 }
 
 impl OverlayRenderer {
+    pub(super) fn device_ptr(&self) -> *mut ID3D11Device { self.device.get() }
+
     /// # Safety
     /// `device` must point to a live ID3D11Device supporting FL 11_0 and deferred
     /// contexts. Call on the render thread; respect any device threading rules.

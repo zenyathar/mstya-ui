@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(MSTYAUI VERSION 0.0.4.2 LANGUAGES CXX)
+project(MSTYAUI VERSION 0.0.4.3 LANGUAGES CXX)
 if(NOT WIN32 OR NOT MSVC OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
     message(FATAL_ERROR "MSTYA SKSE requires x64 Windows MSVC ABI (clang-cl is supported)")
 endif()
@@ -32,6 +32,9 @@ endforeach()
 add_executable(mstya-session-test tests/session_smoke.cpp)
 target_include_directories(mstya-session-test PRIVATE "${MSTYA_ROOT}/include" src)
 target_link_libraries(mstya-session-test PRIVATE mstya_rust)
+add_executable(mstya-present-test tests/present_smoke.cpp src/present.cpp)
+target_include_directories(mstya-present-test PRIVATE "${MSTYA_ROOT}/include" src)
+target_link_libraries(mstya-present-test PRIVATE mstya_rust d3d11.lib dxgi.lib d3dcompiler.lib user32.lib)
 
 # Source only: never mix a random installed CommonLib .lib and different headers.
 find_package(Git REQUIRED)
@@ -66,9 +69,9 @@ endif()
 # The upstream helper is not necessarily defined in the parent's scope.
 include("${MSTYA_COMMONLIB_ROOT}/cmake/CommonLibSSE.cmake")
 add_commonlibsse_plugin(MSTYAUI
-    NAME "MSTYAUI" AUTHOR "MSTYA" VERSION 0.0.4.2
+    NAME "MSTYAUI" AUTHOR "MSTYA" VERSION 0.0.4.3
     USE_ADDRESS_LIBRARY
-    SOURCES src/plugin.cpp)
+    SOURCES src/plugin.cpp src/present.cpp)
 # Explicit runtime gate also exists in SKSEPlugin_Load. Do not deploy on other versions.
 target_include_directories(MSTYAUI SYSTEM BEFORE PRIVATE "${MSTYA_COMMONLIB_ROOT}/include")
 target_include_directories(MSTYAUI PRIVATE "${MSTYA_ROOT}/include" src)
@@ -79,7 +82,8 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
     # CommonLib exports /Zc:preprocessor, which clang-cl ignores.
     target_compile_options(MSTYAUI PRIVATE -Wno-unused-command-line-argument)
 endif()
-target_link_libraries(MSTYAUI PRIVATE mstya_rust)
+set_source_files_properties(src/present.cpp PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
+target_link_libraries(MSTYAUI PRIVATE mstya_rust d3d11.lib dxgi.lib d3dcompiler.lib)
 target_compile_options(MSTYAUI PRIVATE /Z7)
 target_link_options(MSTYAUI PRIVATE /DEBUG:FULL /INCREMENTAL:NO)
 set_target_properties(MSTYAUI PROPERTIES PREFIX "" OUTPUT_NAME "MSTYAUI")

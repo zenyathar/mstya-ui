@@ -1,6 +1,7 @@
 //! All COM objects are owned here, on the preview's UI/render thread.
 //! No game hooks: borrowed-context rendering is isolated in the overlay module.
 mod overlay;
+mod game;
 use crate::mesh::{Mesh, MeshError, Vertex, MAX_VERTICES};
 use mstya_ffi::AbiFrame;
 pub use overlay::{run_overlay_self_test, OverlayRenderer};
