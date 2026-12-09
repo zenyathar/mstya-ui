@@ -1,0 +1,11 @@
+# Architecture / boundaries
+
+Target: Skyrim AE 1.7.104, keyboard and mouse first, independent native DX11 renderer, recognizable Skyrim-style fantasy HUD. Vanilla menus remain untouched until replacements have proven compatible. User themes replace assets by semantic IDs and logical sizes, not by altering widget geometry.
+
+`mstya-core` owns game-independent data and lifecycle; `mstya-layout` calculates stable viewport-relative geometry; `mstya-render-api` owns bounded backend-neutral draw commands; `mstya-widgets` maps snapshots to commands. All forbid unsafe code. `mstya-preview` writes SVG from these exact commands. No game pointers are retained.
+
+Next milestone: C ABI with fixed-width types, repr(C), version/size checks and explicit ownership; no Rust references, Rust enum layout or C++ exceptions across ABI. Catch unwinding at exported boundaries where applicable; no guarantee against native faults. C++ bridge is sole CommonLib/RE consumer. Publish owned data from verified game thread; synchronize or copy into a bounded mailbox before render thread reads it. Current store is single-writer and not yet a thread-safe mailbox. On preload/menu/device loss: invalidate pending draw data; renderer also checks generation before presenting. LoadSucceeded moves to AwaitingSnapshot, not Active. Use actual fresh game state as readiness condition; no arbitrary delay is a safety proof.
+
+DX11 milestone: verify runtime and hook sites; borrow live device/context via explicit COM ownership; validate device/swapchain, preserve/restore modified pipeline state, bounded dynamic vertex data, precompiled HLSL, handle resize/device loss, skip unsupported contexts. Fail closed (hide HUD); never claim that a native fault is recoverable. Keep vanilla HUD visible during initial overlay tests; avoid double HUD only after opt-in replacement works. Independent renderer does not mean independent process/device: ENB/ReShade/other hooks can still conflict.
+
+Future: actual detection values via verified engine integration; vanilla-style eye and directional detection; compass with vanilla marker visibility rules; contextual bars with time-based fade; keyboard/mouse radial menu; semantic asset mapping, bounded texture sizes, fallback assets, schema validation; layout editor. No speculative engine addresses in this milestone.

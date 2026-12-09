@@ -1,0 +1,8 @@
+[workspace]
+resolver = "2"
+members = ["crates/mstya-core", "crates/mstya-render-api", "crates/mstya-layout", "crates/mstya-widgets", "tools/preview"]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2021"
+rust-version = "1.75"

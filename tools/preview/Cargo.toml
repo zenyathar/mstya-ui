@@ -1,0 +1,10 @@
+[package]
+name = "mstya-preview"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+mstya-core = { path = "../../crates/mstya-core" }
+mstya-render-api = { path = "../../crates/mstya-render-api" }
+mstya-widgets = { path = "../../crates/mstya-widgets" }

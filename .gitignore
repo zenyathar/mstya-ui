@@ -1,0 +1,26 @@
+/target/
+/preview/
+/build*/
+
+# Rust
+/target/
+
+# CMake
+/build/
+/build-*/
+CMakeUserPresets.json
+
+# Generated previews
+/preview/
+/preview-*/
+
+# Native artifacts
+*.dll
+*.pdb
+*.obj
+*.lib
+*.log
+
+# Local environment
+.env
+.cache/
