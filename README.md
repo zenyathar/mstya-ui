@@ -1,0 +1,25 @@
+# MSTYA UI 0.0.1 — headless foundation
+
+A standalone Rust HUD core for a future Skyrim AE 1.7.104 SKSE plugin. No runtime dependencies, no Skyrim headers, no Windows SDK, no Scaleform/InfinityUI/CNO/ImGui. This milestone is NOT a game-installable plugin.
+
+## Build and preview (Linux)
+
+Rust 1.75+ and Cargo. From this directory:
+
+```sh
+cargo test --workspace --offline
+cargo run --offline -p mstya-preview -- preview 1920 1080
+xdg-open preview/combat.svg
+```
+
+Other scenes: exploration, sprint, death, loading, reloaded. SVG is a standalone diagnostic preview backend, not a game screenshot or a live renderer. The same draw list will later feed native DX11. For ultrawide use `cargo run --offline -p mstya-preview -- preview-wide 3440 1440`.
+
+## Implemented
+
+- Safe owned snapshots; lifecycle with generations and monotonic sequence within a generation.
+- Loading, menu, failure and dead-player states hide game widgets. No old snapshots accepted following a lifecycle transition.
+- Fixed bottom-center magicka/health/stamina slots with contextual visibility (no movement when one disappears).
+- Bounded draw list (256 quads) and viewport validation. Basic in-code color theme.
+- Six synthetic preview scenes and unit tests.
+
+No animation, font/texture loading, user theme files, compass, detection eye, quick menu, FFI, SKSE bridge or DX11 yet. No Cargo dependencies beyond this workspace. See docs/architecture.md for next steps.
