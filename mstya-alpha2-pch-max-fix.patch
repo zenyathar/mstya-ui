@@ -1,0 +1,27 @@
+diff --git a/bridge/skse/CMakeLists.txt b/bridge/skse/CMakeLists.txt
+index 378cbb3..6148b9f 100644
+--- a/bridge/skse/CMakeLists.txt
++++ b/bridge/skse/CMakeLists.txt
+@@ -59,6 +59,9 @@ add_commonlibsse_plugin(MSTYAUI
+ # Explicit runtime gate also exists in SKSEPlugin_Load. Do not deploy on other versions.
+ target_include_directories(MSTYAUI BEFORE PRIVATE "${MSTYA_COMMONLIB_ROOT}/include")
+ target_include_directories(MSTYAUI PRIVATE "${MSTYA_ROOT}/include" src)
++# CommonLib headers (including generated plugin metadata) require its PCH.
++# Build a target-local PCH: the upstream one is PRIVATE and cannot be inherited.
++target_precompile_headers(MSTYAUI PRIVATE "${MSTYA_COMMONLIB_ROOT}/include/SKSE/Impl/PCH.h")
+ target_link_libraries(MSTYAUI PRIVATE mstya_rust)
+ target_compile_options(MSTYAUI PRIVATE /Z7)
+ target_link_options(MSTYAUI PRIVATE /DEBUG:FULL /INCREMENTAL:NO)
+diff --git a/bridge/skse/src/session.hpp b/bridge/skse/src/session.hpp
+index b16cdf0..445ceea 100644
+--- a/bridge/skse/src/session.hpp
++++ b/bridge/skse/src/session.hpp
+@@ -59,7 +59,7 @@ public:
+     }
+     std::uint32_t publish(Ticket t, MstyaSnapshot value) noexcept {
+         if (!current(t)) return MSTYA_STALE;
+-        if (sequence_ == std::numeric_limits<std::uint64_t>::max()) {
++        if (sequence_ == (std::numeric_limits<std::uint64_t>::max)()) {
+             transition(MSTYA_SUSPEND);
+             return MSTYA_EXHAUSTED;
+         }

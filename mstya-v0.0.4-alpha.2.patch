@@ -1,0 +1,689 @@
+diff --git a/bridge/skse/CMakeLists.txt b/bridge/skse/CMakeLists.txt
+new file mode 100644
+index 0000000..6751f4b
+--- /dev/null
++++ b/bridge/skse/CMakeLists.txt
+@@ -0,0 +1,55 @@
++cmake_minimum_required(VERSION 3.25)
++project(MSTYAUI VERSION 0.0.4.2 LANGUAGES CXX)
++if(NOT WIN32 OR NOT MSVC OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
++    message(FATAL_ERROR "MSTYA SKSE requires x64 Windows MSVC ABI (clang-cl is supported)")
++endif()
++set(CMAKE_CXX_STANDARD 23)
++set(CMAKE_CXX_STANDARD_REQUIRED ON)
++set(CMAKE_MSVC_RUNTIME_LIBRARY MultiThreadedDLL)
++set(CMAKE_INTERPROCEDURAL_OPTIMIZATION OFF)
++get_filename_component(MSTYA_ROOT "${CMAKE_CURRENT_LIST_DIR}/../.." ABSOLUTE)
++set(MSTYA_RUST_LIB "" CACHE FILEPATH "MSVC Rust staticlib")
++set(MSTYA_RUST_NATIVE_LIBS "" CACHE STRING "Native library list reported by rustc")
++set(MSTYA_COMMONLIB_ROOT "" CACHE PATH "Pinned CommonLibSSE-NG source checkout")
++if(NOT EXISTS "${MSTYA_RUST_LIB}" OR NOT MSTYA_RUST_NATIVE_LIBS)
++    message(FATAL_ERROR "Run scripts/build-skse-linux.sh to build and configure the Rust staticlib")
++endif()
++add_library(mstya_rust STATIC IMPORTED GLOBAL)
++set_target_properties(mstya_rust PROPERTIES IMPORTED_LOCATION "${MSTYA_RUST_LIB}")
++target_link_libraries(mstya_rust INTERFACE ${MSTYA_RUST_NATIVE_LIBS})
++
++# First verify cross-language MSVC ABI independently of Skyrim.
++add_executable(mstya-session-test tests/session_smoke.cpp)
++target_include_directories(mstya-session-test PRIVATE "${MSTYA_ROOT}/include" src)
++target_link_libraries(mstya-session-test PRIVATE mstya_rust)
++
++# Source only: never mix a random installed CommonLib .lib and different headers.
++find_package(Git REQUIRED)
++execute_process(COMMAND "${GIT_EXECUTABLE}" -C "${MSTYA_COMMONLIB_ROOT}" rev-parse HEAD
++    RESULT_VARIABLE git_status OUTPUT_VARIABLE commonlib_sha OUTPUT_STRIP_TRAILING_WHITESPACE)
++if(NOT git_status EQUAL 0 OR NOT commonlib_sha STREQUAL "c5424463bba9af0d75cde8640ba7ddd4cacb9e39")
++    message(FATAL_ERROR "CommonLibSSE-NG must be pinned at v7.5.4 / c542446; see docs/skse-alpha2.md")
++endif()
++set(COMMONLIB_PREBUILT OFF CACHE BOOL "Build matching source" FORCE)
++set(COMMONLIB_PREBUILT_DIR "" CACHE PATH "Do not use prebuilt" FORCE)
++set(COMMONLIB_ENABLE_IPO OFF CACHE BOOL "No LTCG" FORCE)
++set(BUILD_TESTS OFF CACHE BOOL "No upstream tests" FORCE)
++set(ENABLE_SKYRIM_SE OFF CACHE BOOL "AE only" FORCE)
++set(ENABLE_SKYRIM_AE ON CACHE BOOL "AE only" FORCE)
++set(ENABLE_SKYRIM_VR OFF CACHE BOOL "AE only" FORCE)
++set(SKSE_SUPPORT_XBYAK OFF CACHE BOOL "No trampoline" FORCE)
++set(SKSE_SUPPORT_PATCH_SAFETY OFF CACHE BOOL "No patching in this plugin" FORCE)
++add_subdirectory("${MSTYA_COMMONLIB_ROOT}" "${CMAKE_CURRENT_BINARY_DIR}/commonlib" EXCLUDE_FROM_ALL)
++# The upstream helper is not necessarily defined in the parent's scope.
++include("${MSTYA_COMMONLIB_ROOT}/cmake/CommonLibSSE.cmake")
++add_commonlibsse_plugin(MSTYAUI
++    NAME "MSTYAUI" AUTHOR "MSTYA" VERSION 0.0.4.2
++    USE_ADDRESS_LIBRARY
++    SOURCES src/plugin.cpp)
++# Explicit runtime gate also exists in SKSEPlugin_Load. Do not deploy on other versions.
++target_include_directories(MSTYAUI BEFORE PRIVATE "${MSTYA_COMMONLIB_ROOT}/include")
++target_include_directories(MSTYAUI PRIVATE "${MSTYA_ROOT}/include" src)
++target_link_libraries(MSTYAUI PRIVATE mstya_rust)
++target_compile_options(MSTYAUI PRIVATE /Z7)
++target_link_options(MSTYAUI PRIVATE /DEBUG:FULL /INCREMENTAL:NO)
++set_target_properties(MSTYAUI PROPERTIES PREFIX "" OUTPUT_NAME "MSTYAUI")
+diff --git a/bridge/skse/src/plugin.cpp b/bridge/skse/src/plugin.cpp
+new file mode 100644
+index 0000000..713dc01
+--- /dev/null
++++ b/bridge/skse/src/plugin.cpp
+@@ -0,0 +1,218 @@
++#include "RE/Skyrim.h"
++#include "SKSE/SKSE.h"
++#include "session.hpp"
++#include <mutex>
++#include <optional>
++#include <string_view>
++#include <exception>
++
++namespace {
++using Message = SKSE::MessagingInterface;
++using mstya::Session;
++std::mutex gate;
++Session session;
++void request_capture();
++void capture_task();
++void install_menu_sink();
++
++// Read-only game access. Called only by SKSE's game-task queue, never by
++// a background worker, DX11 callback or the SKSE load notification itself.
++std::optional<MstyaSnapshot> read_player()
++{
++    auto* player = RE::PlayerCharacter::GetSingleton();
++    if (!player || !player->GetParentCell()) return std::nullopt;
++    auto* owner = player->AsActorValueOwner();
++    if (!owner) return std::nullopt;
++    MstyaSnapshot s{};
++    const auto read = [&](RE::ActorValue av, float& value, float& max) {
++        value = owner->GetActorValue(av);
++        max = player->GetActorValueMax(av);
++    };
++    read(RE::ActorValue::kHealth, s.health, s.health_max);
++    read(RE::ActorValue::kMagicka, s.magicka, s.magicka_max);
++    read(RE::ActorValue::kStamina, s.stamina, s.stamina_max);
++    if (!player->IsDead()) s.flags |= MSTYA_ALIVE;
++    if (player->IsInCombat()) s.flags |= MSTYA_IN_COMBAT;
++    if (player->IsSneaking()) s.flags |= MSTYA_SNEAKING;
++    return s;
++}
++
++std::uint32_t transition_locked(std::uint32_t event, const char* reason)
++{
++    const auto rc = session.transition(event);
++    SKSE::log::info("lifecycle {} event={} generation={} status={}", reason, event, session.generation(), rc);
++    return rc;
++}
++void transition(std::uint32_t event, const char* reason)
++{
++    std::scoped_lock lock(gate);
++    transition_locked(event, reason);
++}
++
++class MenuSink final : public RE::BSTEventSink<RE::MenuOpenCloseEvent> {
++public:
++    RE::BSEventNotifyControl ProcessEvent(const RE::MenuOpenCloseEvent* ev,
++        RE::BSTEventSource<RE::MenuOpenCloseEvent>*) override
++    {
++        if (!ev) return RE::BSEventNotifyControl::kContinue;
++        try {
++            const std::string_view name = ev->menuName;
++            if (ev->opening && name == "Main Menu") {
++                transition(MSTYA_MAIN_MENU, "MainMenu opened");
++            } else if (!ev->opening || name == "HUD Menu") {
++                request_capture();
++            }
++        } catch (const std::exception& e) {
++            SKSE::log::error("menu callback: {}", e.what());
++        } catch (...) {
++            SKSE::log::error("menu callback: unknown C++ exception");
++        }
++        return RE::BSEventNotifyControl::kContinue;
++    }
++};
++
++// Process-lifetime plugin, no live unload. Only accessed from game tasks.
++void install_menu_sink()
++{
++    static MenuSink sink;
++    static bool installed = false;
++    if (installed) return;
++    if (auto* ui = RE::UI::GetSingleton()) {
++        ui->AddEventSink(&sink);
++        installed = true;
++        SKSE::log::info("menu sink installed");
++    }
++}
++
++void capture_task()
++{
++    std::optional<Session::Ticket> ticket;
++    {
++        std::scoped_lock lock(gate);
++        ticket = session.take();
++    }
++    if (!ticket) return;
++    try {
++        install_menu_sink();
++        auto* ui = RE::UI::GetSingleton();
++        // A successful load notification is not sufficient proof of readiness.
++        if (!ui || ui->IsMenuOpen("Main Menu") || ui->IsMenuOpen("Loading Menu") ||
++            ui->IsMenuOpen("RaceSex Menu") || !ui->IsMenuOpen("HUD Menu") || ui->GameIsPaused()) {
++            SKSE::log::debug("capture postponed: game/UI not ready");
++            return; // A later menu event can request another capture.
++        }
++        {
++            std::scoped_lock lock(gate);
++            if (!session.current(*ticket)) return;
++        }
++        // No engine calls while holding our mutex. This is only a generation
++        // guard, not a proof of engine lifetime if Skyrim changes threading.
++        const auto snapshot = read_player();
++        std::scoped_lock lock(gate);
++        if (!session.current(*ticket)) return; // never retag already-read data
++        if (!snapshot) {
++            transition_locked(MSTYA_SUSPEND, "player/owner/cell unavailable");
++            return;
++        }
++        const auto rc = session.publish(*ticket, *snapshot);
++        if (rc != MSTYA_OK) {
++            SKSE::log::error("publish rejected status={} generation={}", rc, session.generation());
++            return;
++        }
++        MstyaFrame f{};
++        const auto frame_rc = mstya_get_frame(MSTYA_ABI_VERSION, 1920, 1080, &f, sizeof(f));
++        SKSE::log::info("snapshot gen={} HP={:.2f}/{:.2f} MP={:.2f}/{:.2f} ST={:.2f}/{:.2f} flags={} frame_status={} quads={} rev={}",
++            ticket->generation, snapshot->health, snapshot->health_max, snapshot->magicka, snapshot->magicka_max,
++            snapshot->stamina, snapshot->stamina_max, snapshot->flags, frame_rc, f.count, f.revision);
++    } catch (const std::exception& e) {
++        SKSE::log::error("capture exception: {}", e.what());
++        std::scoped_lock lock(gate);
++        if (session.current(*ticket)) transition_locked(MSTYA_SUSPEND, "capture exception");
++    } catch (...) {
++        SKSE::log::error("capture unknown C++ exception");
++        std::scoped_lock lock(gate);
++        if (session.current(*ticket)) transition_locked(MSTYA_SUSPEND, "capture exception");
++    }
++}
++
++void request_capture()
++{
++    const auto* tasks = SKSE::GetTaskInterface();
++    if (!tasks) return;
++    {
++        std::scoped_lock lock(gate);
++        if (!session.request()) return;
++    }
++    try {
++        tasks->AddTask(capture_task);
++    } catch (...) {
++        std::scoped_lock lock(gate);
++        session.enqueue_failed();
++        transition_locked(MSTYA_SUSPEND, "task enqueue failed");
++    }
++}
++
++void on_message(Message::Message* msg)
++{
++    if (!msg) return;
++    try {
++        switch (msg->type) {
++        case Message::kDataLoaded:
++            SKSE::log::info("DataLoaded; engine sampling not armed");
++            break;
++        case Message::kInputLoaded:
++            if (const auto* tasks = SKSE::GetTaskInterface()) {
++                tasks->AddTask([] {
++                    try { install_menu_sink(); }
++                    catch (...) { SKSE::log::error("menu registration failed"); }
++                });
++            }
++            break;
++        case Message::kPreLoadGame:
++            transition(MSTYA_BEGIN_LOAD, "PreLoadGame");
++            break;
++        case Message::kPostLoadGame: {
++            // SKSE dispatches (void*)result, length=1. Do NOT dereference data.
++            const auto payload = reinterpret_cast<std::uintptr_t>(msg->data);
++            const bool success = msg->dataLen == 1 && payload == 1;
++            if (msg->dataLen != 1 || payload > 1)
++                SKSE::log::warn("unexpected PostLoadGame payload; treating as failure");
++            transition(success ? MSTYA_LOAD_SUCCEEDED : MSTYA_LOAD_FAILED, "PostLoadGame");
++            if (success) request_capture();
++            break;
++        }
++        case Message::kNewGame:
++            transition(MSTYA_NEW_GAME, "NewGame");
++            request_capture();
++            break;
++        case Message::kSaveGame:
++            request_capture();
++            break;
++        default: break;
++        }
++    } catch (const std::exception& e) {
++        SKSE::log::error("SKSE message exception: {}", e.what());
++    } catch (...) {
++        SKSE::log::error("SKSE message unknown C++ exception");
++    }
++}
++} // namespace
++
++SKSEPluginLoad(const SKSE::LoadInterface* skse)
++{
++    if (!skse || skse->IsEditor() || skse->RuntimeVersion() != SKSE::RUNTIME_SSE_1_7_104)
++        return false;
++    SKSE::Init(skse, {.log = true, .logLevel = spdlog::level::debug, .logName = "MSTYAUI"});
++    SKSE::log::info("MSTYA UI 0.0.4-alpha.2; diagnostic bridge, no hooks, no renderer");
++    if (mstya_abi_version() != MSTYA_ABI_VERSION) {
++        SKSE::log::error("Rust ABI mismatch");
++        return false;
++    }
++    const auto* messages = SKSE::GetMessagingInterface();
++    if (!messages || !SKSE::GetTaskInterface() || !messages->RegisterListener(on_message)) {
++        SKSE::log::error("required SKSE interfaces unavailable");
++        return false;
++    }
++    SKSE::log::info("Rust ABI {} verified; SKSE listener registered", mstya_abi_version());
++    return true;
++}
+diff --git a/bridge/skse/src/session.hpp b/bridge/skse/src/session.hpp
+new file mode 100644
+index 0000000..b16cdf0
+--- /dev/null
++++ b/bridge/skse/src/session.hpp
+@@ -0,0 +1,79 @@
++#pragma once
++#include "mstya/ffi.h"
++#include <cstdint>
++#include <limits>
++#include <optional>
++
++namespace mstya {
++// No RE types here. Caller serializes access (including queued-task tickets).
++class Session {
++public:
++    enum class Phase { boot, loading, ready, main_menu, suspended, fault };
++    struct Ticket { std::uint64_t generation; };
++
++    Phase phase() const noexcept { return phase_; }
++    std::uint64_t generation() const noexcept { return generation_; }
++    std::uint32_t transition(std::uint32_t event) noexcept {
++        if (phase_ == Phase::fault) return MSTYA_INTERNAL;
++        if ((event == MSTYA_LOAD_SUCCEEDED || event == MSTYA_LOAD_FAILED) && phase_ != Phase::loading)
++            return MSTYA_WRONG_PHASE;
++        Phase next;
++        switch (event) {
++        case MSTYA_BEGIN_LOAD: next = Phase::loading; break;
++        case MSTYA_LOAD_SUCCEEDED: case MSTYA_NEW_GAME: next = Phase::ready; break;
++        case MSTYA_MAIN_MENU: next = Phase::main_menu; break;
++        case MSTYA_LOAD_FAILED: case MSTYA_SUSPEND: next = Phase::suspended; break;
++        default: return MSTYA_BAD_VALUE;
++        }
++        std::uint64_t g{};
++        auto rc = mstya_transition(MSTYA_ABI_VERSION, event, &g);
++        if (rc != MSTYA_OK) {
++            phase_ = Phase::fault;
++            requested_.reset();
++            return rc;
++        }
++        generation_ = g;
++        sequence_ = 0;
++        phase_ = next;
++        requested_.reset(); // A pending task may still exist but owns no old snapshot.
++        return rc;
++    }
++    // Coalesce triggers into at most one queued task, even across a reload.
++    bool request() noexcept {
++        if (phase_ != Phase::ready) return false;
++        requested_ = Ticket{generation_};
++        if (queued_) return false;
++        queued_ = true;
++        return true;
++    }
++    void enqueue_failed() noexcept { queued_ = false; requested_.reset(); }
++    std::optional<Ticket> take() noexcept {
++        queued_ = false;
++        auto result = requested_;
++        requested_.reset();
++        if (!result || !current(*result)) return std::nullopt;
++        return result;
++    }
++    bool current(Ticket t) const noexcept {
++        return phase_ == Phase::ready && generation_ == t.generation;
++    }
++    std::uint32_t publish(Ticket t, MstyaSnapshot value) noexcept {
++        if (!current(t)) return MSTYA_STALE;
++        if (sequence_ == std::numeric_limits<std::uint64_t>::max()) {
++            transition(MSTYA_SUSPEND);
++            return MSTYA_EXHAUSTED;
++        }
++        value.generation = t.generation;
++        value.sequence = sequence_ + 1;
++        const auto rc = mstya_publish(MSTYA_ABI_VERSION, &value, sizeof(value));
++        if (rc == MSTYA_OK) ++sequence_;
++        else transition(MSTYA_SUSPEND); // Never keep a known-invalid snapshot active.
++        return rc;
++    }
++private:
++    Phase phase_{Phase::boot};
++    std::uint64_t generation_{0}, sequence_{0};
++    bool queued_{false};
++    std::optional<Ticket> requested_;
++};
++}
+diff --git a/bridge/skse/tests/session_smoke.cpp b/bridge/skse/tests/session_smoke.cpp
+new file mode 100644
+index 0000000..d1a05e2
+--- /dev/null
++++ b/bridge/skse/tests/session_smoke.cpp
+@@ -0,0 +1,71 @@
++#include "session.hpp"
++#include <cstdlib>
++#include <iostream>
++#include <limits>
++
++namespace {
++void require(bool ok, const char* message) {
++    if (!ok) { std::cerr << "FAIL: " << message << '\n'; std::exit(1); }
++}
++MstyaSnapshot valid() {
++    MstyaSnapshot s{};
++    s.health = 60; s.health_max = 100;
++    s.magicka = 100; s.magicka_max = 100;
++    s.stamina = 70; s.stamina_max = 100;
++    s.flags = MSTYA_ALIVE;
++    return s;
++}
++MstyaFrame frame() {
++    MstyaFrame f{};
++    require(mstya_get_frame(MSTYA_ABI_VERSION, 1920, 1080, &f, sizeof(f)) == MSTYA_OK, "get frame");
++    return f;
++}
++}
++int main() {
++    using mstya::Session;
++    Session s;
++    require(mstya_abi_version() == MSTYA_ABI_VERSION, "ABI version");
++    require(!s.request(), "boot cannot enqueue");
++    require(s.transition(MSTYA_LOAD_SUCCEEDED) == MSTYA_WRONG_PHASE, "unmatched postload");
++    require(s.transition(MSTYA_NEW_GAME) == MSTYA_OK, "new game");
++    require(frame().count == 0, "no HUD before snapshot");
++    require(s.request() && !s.request(), "one queued task");
++    const auto old = s.take();
++    require(old.has_value(), "initial ticket");
++    require(s.publish(*old, valid()) == MSTYA_OK, "first publish");
++    require(frame().count > 0, "real Rust generates geometry");
++    require(s.request(), "queue previous generation");
++    require(s.transition(MSTYA_BEGIN_LOAD) == MSTYA_OK, "begin load");
++    require(frame().count == 0 && !s.request(), "loading hides and blocks capture");
++    require(s.transition(MSTYA_LOAD_SUCCEEDED) == MSTYA_OK, "load succeeded");
++    require(!s.request(), "reuse already queued task, new ticket only");
++    const auto fresh = s.take();
++    require(fresh && fresh->generation != old->generation, "fresh capture ticket");
++    require(s.publish(*old, valid()) == MSTYA_STALE, "old captured data rejected");
++    require(frame().count == 0, "old data does not activate HUD");
++    require(s.publish(*fresh, valid()) == MSTYA_OK, "new capture accepted");
++    auto dead = valid(); dead.flags = 0;
++    require(s.publish(*fresh, dead) == MSTYA_OK && frame().count == 0, "death hides HUD");
++    auto invalid = valid(); invalid.health_max = std::numeric_limits<float>::quiet_NaN();
++    require(s.publish(*fresh, invalid) == MSTYA_INVALID_VITALS, "NaN rejected");
++    require(s.phase() == Session::Phase::suspended && frame().count == 0, "invalid capture suspends");
++    require(!s.request(), "suspended does not capture");
++    require(s.transition(MSTYA_BEGIN_LOAD) == MSTYA_OK, "retry load");
++    require(s.transition(MSTYA_LOAD_FAILED) == MSTYA_OK && frame().count == 0, "failed load hides");
++    for (int i = 0; i < 300; ++i) {
++        require(s.transition(MSTYA_BEGIN_LOAD) == MSTYA_OK, "stress begin");
++        require(s.transition(MSTYA_LOAD_SUCCEEDED) == MSTYA_OK, "stress post");
++        require(s.request() && !s.request(), "stress coalescing");
++        auto ticket = s.take(); require(ticket.has_value(), "stress take");
++        require(s.publish(*ticket, valid()) == MSTYA_OK, "stress publish");
++        require(s.request(), "queue before menu");
++        require(s.transition(MSTYA_MAIN_MENU) == MSTYA_OK, "main menu");
++        require(!s.take() && frame().count == 0, "cancel queued capture");
++        require(s.publish(*ticket, valid()) == MSTYA_STALE, "reject late publication");
++    }
++    require(s.transition(MSTYA_NEW_GAME) == MSTYA_OK, "new session after stress");
++    require(s.request(), "enqueue failure test"); s.enqueue_failed();
++    require(s.request(), "can requeue after enqueue failed");
++    require(s.take().has_value(), "requeue accepted");
++    std::cout << "MSTYA session QA PASS: 300 reloads, real Rust ABI, coalescing, stale capture and invalidation\n";
++}
+diff --git a/docs/skse-alpha2.md b/docs/skse-alpha2.md
+new file mode 100644
+index 0000000..4de1f93
+--- /dev/null
++++ b/docs/skse-alpha2.md
+@@ -0,0 +1,140 @@
++# MSTYA UI 0.0.4-alpha.2 — diagnostic engine bridge
++
++Target: Skyrim AE 1.7.104.0, SKSE 2.3.1, matching Address Library
++`Data/SKSE/Plugins/versionlib-1-7-104-0.bin`. No other runtime is enabled in the
++plugin loader. This is a read-only diagnostic DLL, not a HUD release. It does
++not replace the vanilla HUD, install any hooks, modify game state, create a
++save record, spawn background threads, or create a graphics context.
++
++## Build on Arch
++
++Use the already established clang-cl/lld-link/xwin toolchain. Install the Rust
++MSVC standard library (the GNU target used by the independent DX11 preview is
++not used for this DLL):
++
++```sh
++rustup target add x86_64-pc-windows-msvc
++```
++
++CommonLib is built from a separate pinned checkout, not from whatever version
++happens to be installed in CNO's vcpkg tree. This also avoids mixing headers
++and a static library from different builds. The audited baseline for this
++patch is alandtse/CommonLibSSE-NG **v7.5.4**, commit
++`c5424463bba9af0d75cde8640ba7ddd4cacb9e39`.
++
++```sh
++export COMMONLIB_ROOT="$HOME/Projects/skse-dev/CommonLibSSE-NG-mstya-v7.5.4"
++git clone --branch v7.5.4 --depth 1 --recurse-submodules \
++  https://github.com/alandtse/CommonLibSSE-NG.git "$COMMONLIB_ROOT"
++git -C "$COMMONLIB_ROOT" rev-parse HEAD
++```
++
++If it already exists, skip clone and check its revision. Newer CommonLib
++releases exist; they are not interchangeable without checking the API and
++rebuilding. CommonLib remains a reverse-engineered dependency; the pin does
++not by itself establish correctness for all game layouts.
++
++The script defaults to your existing xwin sysroot and the CNO build's MSVC
++vcpkg dependency prefix, **not** to its CommonLib library. This prefix should
++contain Windows x64 MSVC static spdlog/fmt/DirectXTK/DirectXMath and rapidcsv
++headers, with dynamic CRT. If it is elsewhere, set these explicitly:
++
++```sh
++export XWIN_SYSROOT="$HOME/xwin-out"
++export MSTYA_DEPS_PREFIX="$HOME/Projects/skse-dev/cno-reload-fix/build-linux/vcpkg_installed/x64-windows-clangcl"
++# If needed, locate the actual prefix instead:
++find "$HOME/Projects/skse-dev/cno-reload-fix" -name rapidcsv.h -print
++```
++
++If the earlier prefix is incomplete, install the pinned CommonLib manifest
++with vcpkg, its Linux cross-compile triplet/ports and xwin chainload toolchain;
++then set MSTYA_DEPS_PREFIX to the resulting target-triplet directory. Do not
++point to a native Linux or MinGW library prefix. The script does not change
++or install anything in CNO, Steam, Wine, or your game.
++
++```sh
++cargo test --workspace --offline
++bash scripts/test-session-linux.sh
++bash scripts/build-skse-linux.sh --smoke-only
++wine build-skse/mstya-session-test.exe
++bash scripts/build-skse-linux.sh
++```
++
++The first MSVC smoke test links the actual Rust static library into an ordinary
++Windows executable. The full build compiles CommonLibSSE-NG from source and
++produces `build-skse/MSTYAUI.dll` and, with working LLVM debug support,
++`build-skse/MSTYAUI.pdb`. Native dependency link flags come from rustc's
++`--print=native-static-libs`; Rust and C++ both use the dynamic release CRT.
++Build logs are in `build-skse/`. `JOBS=2` can reduce RAM usage. `MSTYA_BUILD_DIR`
++can select a different dedicated build tree; use a new directory if the
++compiler, target ABI, or dependency paths change.
++
++## Design
++
++SKSE messages drive Rust transitions through a C++ `Session` controller.
++`PreLoadGame` immediately discards old state, `PostLoadGame` only arms capture
++on success, and `NewGame` starts a new generation. SKSE's PostLoadGame message
++encodes a boolean in the pointer value (0 or 1, dataLen 1); it must not be
++dereferenced. A menu event sink detects Main Menu entry, HUD opening and menu
++closure, and requests a snapshot; SaveGame also requests one. All engine reads
++are performed via SKSE AddTask. UI/cell checks guard against premature capture.
++No pointer to a game object or menu crosses the C ABI. A queued task carries
++no engine data, and already-captured data is rejected if the generation changes.
++
++The bridge coalesces capture requests to a single queued task; on execution it
++reads a fresh ticket, then checks the generation again before publication. No
++state lock is held during the engine calls. The ticket guard protects the
++published data; it does not pin engine object lifetime if the engine invokes
++load/unload concurrently with game tasks. There is no live unload support.
++C++ exception handlers do not catch access violations. A failed capture (missing
++player/owner/cell or invalid actor values) suspends until the next successful
++load/new game. A temporarily busy menu simply postpones capture; a later menu
++event or save can request a new sample. No continuous sampling or real-time
++visibility is implemented in this milestone; do not connect its event-only
++sampling to the overlay until the game-update/lifecycle integration is tested.
++
++Current actor values use the ActorValueOwner accessor. Maxima use
++`Actor::GetActorValueMax` (permanent value plus temporary modifier), not base
++values. Combat/sneak/death are engine-derived. The bridge calls Rust's
++`mstya_get_frame` at a fixed diagnostic viewport of 1920x1080 and logs the quad
++count; it never submits graphics commands. With full vitals outside combat,
++zero quads is expected. Flags: alive=1, combat=2, sneaking=4 (bitmask).
++
++## Test in Skyrim
++
++Use a separate Fluorine mod directory `MSTYA UI - Diagnostic Alpha 2` with
++`SKSE/Plugins/MSTYAUI.dll` (and matching PDB if present). Verify matching runtime,
++SKSE and Address Library first. Use a disposable save or a separate profile.
++No original mod files need to be overwritten. Inspect `MSTYAUI.log` in the
++standard SKSE log directory (the Wine/Proton Windows Documents folder) and
++`skse64.log`. Disable the diagnostic mod if the game stops loading.
++
++1. Start game; verify the Rust ABI and registered SKSE listener in MSTYAUI.log.
++2. Load a save. Verify `PreLoadGame`, `PostLoadGame` and a new snapshot. If it
++   reports `capture postponed`, open and close inventory once in normal gameplay.
++3. Sprint, cast a spell, or take damage, then close inventory; check HP/MP/ST
++   against the actual in-game values. Compare with full bars after recovery.
++4. Quicksave/reload repeatedly. Verify new generations, and no active capture
++   while loading. Return to the main menu, load another save.
++5. Test new game separately; after character creation, close a menu in gameplay
++   to trigger capture. Verify no visual change to vanilla HUD.
++
++Expected log excerpt (numbers are illustrative, not measurements):
++
++```
++MSTYA UI 0.0.4-alpha.2; diagnostic bridge, no hooks, no renderer
++Rust ABI 1 verified; SKSE listener registered
++lifecycle PreLoadGame event=1 generation=2 status=0
++lifecycle PostLoadGame event=2 generation=3 status=0
++snapshot gen=3 HP=100.00/100.00 MP=80.00/100.00 ST=100.00/100.00 flags=1 frame_status=0 quads=3 rev=4
++```
++
++Source references (API names and ABI behavior):
++- https://github.com/alandtse/CommonLibSSE-NG/tree/c5424463bba9af0d75cde8640ba7ddd4cacb9e39
++- https://github.com/ianpatt/skse64/blob/master/skse64/Hooks_SaveLoad.cpp
++- https://doc.rust-lang.org/stable/reference/linkage.html
++
++The diagnostic C++ sources are original. CommonLib is a GPL-3.0-or-later
++library: before public distribution, review the combined plugin's licensing
++and publish corresponding source/required notices. This patch does not bundle
++CommonLib source or a compiled DLL.
+diff --git a/scripts/build-skse-linux.sh b/scripts/build-skse-linux.sh
+new file mode 100755
+index 0000000..5287e0c
+--- /dev/null
++++ b/scripts/build-skse-linux.sh
+@@ -0,0 +1,74 @@
++#!/usr/bin/env bash
++set -euo pipefail
++cd "$(dirname "${BASH_SOURCE[0]}")/.."
++root="$PWD"
++: "${COMMONLIB_ROOT:=$HOME/Projects/skse-dev/CommonLibSSE-NG-mstya-v7.5.4}"
++: "${XWIN_SYSROOT:=$HOME/xwin-out}"
++: "${MSTYA_DEPS_PREFIX:=$HOME/Projects/skse-dev/cno-reload-fix/build-linux/vcpkg_installed/x64-windows-clangcl}"
++: "${MSTYA_BUILD_DIR:=$root/build-skse}"
++: "${JOBS:=4}"
++for cmd in cargo rustc git cmake ninja clang-cl lld-link; do command -v "$cmd" >/dev/null; done
++pin=c5424463bba9af0d75cde8640ba7ddd4cacb9e39
++if [[ ! -d "$COMMONLIB_ROOT" ]] || [[ "$(git -C "$COMMONLIB_ROOT" rev-parse HEAD 2>/dev/null || true)" != "$pin" ]]; then
++    echo "Expected CommonLibSSE-NG v7.5.4 at $COMMONLIB_ROOT" >&2
++    echo "See docs/skse-alpha2.md (clone the pinned checkout separately)." >&2
++    exit 1
++fi
++if [[ -n "$(git -C "$COMMONLIB_ROOT" status --porcelain --untracked-files=no)" ]]; then
++    echo 'CommonLib has tracked modifications or changed submodules; refusing mixed source build.' >&2; exit 1
++fi
++[[ -d "$XWIN_SYSROOT" ]] || { echo "Missing xwin sysroot: $XWIN_SYSROOT" >&2; exit 1; }
++[[ -d "$MSTYA_DEPS_PREFIX/include" ]] || { echo "Missing MSVC dependency prefix: $MSTYA_DEPS_PREFIX" >&2; exit 1; }
++[[ -f "$MSTYA_DEPS_PREFIX/include/rapidcsv.h" ]] || { echo 'Missing rapidcsv.h in dependency prefix' >&2; exit 1; }
++mkdir -p "$MSTYA_BUILD_DIR"
++MSTYA_BUILD_DIR="$(realpath "$MSTYA_BUILD_DIR")"
++COMMONLIB_ROOT="$(realpath "$COMMONLIB_ROOT")"
++MSTYA_DEPS_PREFIX="$(realpath "$MSTYA_DEPS_PREFIX")"
++XWIN_SYSROOT="$(realpath "$XWIN_SYSROOT")"
++export XWIN_SYSROOT
++# Avoid inherited GNU flags and static CRT. The final DLL uses dynamic MSVC CRT.
++export CARGO_TARGET_DIR="$MSTYA_BUILD_DIR/rust-target"
++unset CARGO_ENCODED_RUSTFLAGS
++export RUSTFLAGS='-C target-feature=-crt-static -C debuginfo=1'
++export CARGO_TERM_COLOR=never
++cargo rustc --offline --release --target x86_64-pc-windows-msvc \
++    -p mstya-ffi --lib -- --print=native-static-libs 2>&1 | tee "$MSTYA_BUILD_DIR/rust-build.log"
++rustlib="$CARGO_TARGET_DIR/x86_64-pc-windows-msvc/release/mstya_ffi.lib"
++[[ -f "$rustlib" ]] || { echo "Missing Rust staticlib: $rustlib" >&2; exit 1; }
++libs="$(sed -n 's/^.*native-static-libs: //p' "$MSTYA_BUILD_DIR/rust-build.log" | tail -n 1)"
++if [[ -z "$libs" ]]; then
++    # Cargo can omit compiler notes on a cache hit. Reuse only the list from
++    # an earlier invocation with the same compiler and flags in this build tree.
++    [[ -f "$MSTYA_BUILD_DIR/rust-native-libs.txt" && -f "$MSTYA_BUILD_DIR/rust-version.txt" ]] &&
++      [[ "$(cat "$MSTYA_BUILD_DIR/rust-version.txt")" == "$(rustc -Vv)" ]] || {
++        echo 'No native-static-libs output: use a fresh MSTYA_BUILD_DIR.' >&2; exit 1;
++    }
++    libs="$(cat "$MSTYA_BUILD_DIR/rust-native-libs.txt")"
++fi
++read -r -a libarray <<< "$libs"
++for lib in "${libarray[@]}"; do
++    [[ "$lib" =~ ^[A-Za-z0-9_.-]+\.lib$ ]] || { echo "Unexpected rustc link argument: $lib" >&2; exit 1; }
++done
++printf '%s\n' "$libs" > "$MSTYA_BUILD_DIR/rust-native-libs.txt"
++rustc -Vv > "$MSTYA_BUILD_DIR/rust-version.txt"
++native_libs="$(IFS=';'; echo "${libarray[*]}")"
++# Reuse only dependency libraries from the CNO prefix; no CommonLib headers/lib
++# are obtained through find_package. CommonLib is built from its pinned source.
++cmake -S bridge/skse -B "$MSTYA_BUILD_DIR" -G Ninja \
++    -DCMAKE_TOOLCHAIN_FILE="$COMMONLIB_ROOT/cmake/toolchain-linux-clangcl.cmake" \
++    -DXWIN_SYSROOT="$XWIN_SYSROOT" \
++    -DCMAKE_BUILD_TYPE=RelWithDebInfo \
++    -DCMAKE_PREFIX_PATH="$MSTYA_DEPS_PREFIX" \
++    -DCMAKE_FIND_PACKAGE_PREFER_CONFIG=ON \
++    -DRAPIDCSV_INCLUDE_DIRS="$MSTYA_DEPS_PREFIX/include" \
++    -DMSTYA_COMMONLIB_ROOT="$COMMONLIB_ROOT" \
++    -DMSTYA_RUST_LIB="$rustlib" \
++    -DMSTYA_RUST_NATIVE_LIBS="$native_libs" 2>&1 | tee "$MSTYA_BUILD_DIR/configure.log"
++cmake --build "$MSTYA_BUILD_DIR" --target mstya-session-test --parallel "$JOBS" 2>&1 | tee "$MSTYA_BUILD_DIR/session-build.log"
++if [[ "${1:-}" == --smoke-only ]]; then
++    echo "Built $MSTYA_BUILD_DIR/mstya-session-test.exe; run it with Wine before the full build."
++    exit 0
++fi
++cmake --build "$MSTYA_BUILD_DIR" --target MSTYAUI --parallel "$JOBS" 2>&1 | tee "$MSTYA_BUILD_DIR/plugin-build.log"
++[[ -f "$MSTYA_BUILD_DIR/MSTYAUI.dll" ]]
++echo "Built $MSTYA_BUILD_DIR/MSTYAUI.dll (not deployed)"
+diff --git a/scripts/test-session-linux.sh b/scripts/test-session-linux.sh
+new file mode 100755
+index 0000000..acdfe87
+--- /dev/null
++++ b/scripts/test-session-linux.sh
+@@ -0,0 +1,10 @@
++#!/usr/bin/env bash
++set -euo pipefail
++cd "$(dirname "${BASH_SOURCE[0]}")/.."
++export CARGO_TARGET_DIR="$PWD/target"
++cargo build --offline -p mstya-ffi
++mkdir -p target/session-smoke
++"${CXX:-c++}" -std=c++20 -O2 -Wall -Wextra -Werror -pthread \
++    -Iinclude -Ibridge/skse/src bridge/skse/tests/session_smoke.cpp \
++    target/debug/libmstya_ffi.a -ldl -lm -lrt -lutil -o target/session-smoke/session_smoke
++target/session-smoke/session_smoke
