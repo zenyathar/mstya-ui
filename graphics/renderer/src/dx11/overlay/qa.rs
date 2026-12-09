@@ -388,11 +388,28 @@ pub fn run_overlay_self_test(warp: bool) -> Result<(), RenderError> {
         ensure(unsafe { overlay.draw_with_uv(context.get(), target.get(), w, h, &mixed, Some(&[uv, UvRect::default()]))? }, "QA mixed draw missing")?;
         before.compare(&HostState::capture(&context))?;
         verify_pixels(&context, &tex, &staging, w, h, Some([expected, 0, 0, 255]), Some([0, 128, 127, 255]))?;
+        if i == 0 {
+            let image = Arc::new(AtlasImage::from_rgba(1, 1, vec![0, 255, 0, 128]).unwrap());
+            overlay.set_atlas(Some(&image))?;
+            let mut external = AbiFrame::default();
+            external.count = 1;
+            external.quads[0] = AbiQuad { rgba: [255; 4], ..frame.quads[0] };
+            let uv = UvRect { u0: 0.5, v0: 0.5, u1: 0.5, v1: 0.5 };
+            unsafe { (*context.get()).ClearRenderTargetView(target.get(), &[0., 0., 1., 1.]); }
+            ensure(unsafe { overlay.draw_with_uv(context.get(), target.get(), w, h, &external, Some(&[uv]))? }, "QA external atlas draw missing")?;
+            before.compare(&HostState::capture(&context))?;
+            verify_pixels(&context, &tex, &staging, w, h, Some([0, 128, 127, 255]), None)?;
+            overlay.set_atlas(None)?;
+            unsafe { (*context.get()).ClearRenderTargetView(target.get(), &[0., 0., 1., 1.]); }
+            ensure(unsafe { overlay.draw(context.get(), target.get(), w, h, &frame)? }, "QA built-in atlas restore missing")?;
+            before.compare(&HostState::capture(&context))?;
+            verify_pixels(&context, &tex, &staging, w, h, Some([128, 0, 127, 255]), None)?;
+        }
         // Clear only the private QA host. The production overlay never does so.
         unsafe {
             (*context.get()).ClearState();
         }
     }
-    println!("MSTYA overlay QA PASS: 64 target recreations, 320 calls (128 drawn), solid/mixed pixel readback and host SRV/sampler/state verified");
+    println!("MSTYA overlay QA PASS: 64 target recreations, 322 calls (130 drawn), solid/mixed/external pixel readback and host SRV/sampler/state verified");
     Ok(())
 }

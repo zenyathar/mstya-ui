@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(MSTYAUI VERSION 0.0.5.2 LANGUAGES CXX)
+project(MSTYAUI VERSION 0.0.5.3 LANGUAGES CXX)
 if(NOT WIN32 OR NOT MSVC OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
     message(FATAL_ERROR "MSTYA SKSE requires x64 Windows MSVC ABI (clang-cl is supported)")
 endif()
@@ -69,7 +69,7 @@ endif()
 # The upstream helper is not necessarily defined in the parent's scope.
 include("${MSTYA_COMMONLIB_ROOT}/cmake/CommonLibSSE.cmake")
 add_commonlibsse_plugin(MSTYAUI
-    NAME "MSTYAUI" AUTHOR "MSTYA" VERSION 0.0.5.2
+    NAME "MSTYAUI" AUTHOR "MSTYA" VERSION 0.0.5.3
     USE_ADDRESS_LIBRARY
     SOURCES src/plugin.cpp src/present.cpp)
 # Explicit runtime gate also exists in SKSEPlugin_Load. Do not deploy on other versions.

@@ -46,6 +46,12 @@ impl OverlayRenderer {
         })
     }
 
+    /// Select the immutable atlas belonging to the next frame. On failure
+    /// keep the previous GPU resource; caller must skip the incompatible frame.
+    pub fn set_atlas(&mut self, image: Option<&Arc<AtlasImage>>) -> Result<(), RenderError> {
+        self.pipeline.select_atlas(&self.device, image)
+    }
+
     /// Returns true if a nonempty command list was executed. Empty or fully
     /// clipped frames are no-ops. No clearing, resizing, or presenting the host.
     ///
@@ -65,11 +71,13 @@ impl OverlayRenderer {
         height: u32,
         frame: &AbiFrame,
     ) -> Result<bool, RenderError> {
+        self.set_atlas(None)?;
         // SAFETY: identical requirements to draw_with_uv; None selects white texels.
         unsafe { self.draw_with_uv(immediate, target, width, height, frame, None) }
     }
 
-    /// Same as draw, with one validated UV rectangle per quad (None = solid).
+    /// Same as draw, with one validated UV rectangle per quad. None samples
+    /// the built-in white texel; select the built-in atlas first for solid draws.
     /// # Safety
     /// All of draw's device, thread, synchronization and lifetime requirements apply.
     pub unsafe fn draw_with_uv(
@@ -152,7 +160,7 @@ impl OverlayRenderer {
             c.IASetVertexBuffers(0, 1, &p.buffer.get(), &stride, &offset);
             c.VSSetShader(p.vertex.get(), null(), 0);
             c.PSSetShader(p.pixel.get(), null(), 0);
-            c.PSSetShaderResources(0, 1, &p.atlas.get());
+            c.PSSetShaderResources(0, 1, &p.active_atlas());
             c.PSSetSamplers(0, 1, &p.sampler.get());
             c.OMSetBlendState(p.blend.get(), &[0.; 4], u32::MAX);
             c.Draw(self.mesh.vertices().len() as u32, 0);

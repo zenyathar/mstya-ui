@@ -13,6 +13,8 @@ struct ThemeFile {
     enum class Kind { content, missing, unreadable, oversized };
     Kind kind;
     std::string bytes;
+    Kind atlas_kind = Kind::missing;
+    std::string atlas_bytes = {};
     bool operator==(const ThemeFile&) const = default;
 };
 inline ThemeFile read_theme_file(const std::filesystem::path& path, std::size_t limit) {
@@ -29,6 +31,20 @@ inline ThemeFile read_theme_file(const std::filesystem::path& path, std::size_t 
     const auto size = static_cast<std::size_t>(in.gcount());
     if (size > limit) return {Kind::oversized, {}};
     return {Kind::content, std::string(buffer.data(), size)};
+}
+
+// One stable observation covers both files. The Rust parser is authoritative;
+// the substring check merely avoids reading a PNG for legacy themes.
+inline ThemeFile read_theme_bundle(const std::filesystem::path& theme,
+                                  const std::filesystem::path& png,
+                                  std::size_t theme_limit, std::size_t png_limit) {
+    auto file = read_theme_file(theme, theme_limit);
+    if (file.kind == ThemeFile::Kind::content && file.bytes.find("artisan") != std::string::npos) {
+        auto image = read_theme_file(png, png_limit);
+        file.atlas_kind = image.kind;
+        file.atlas_bytes = std::move(image.bytes);
+    }
+    return file;
 }
 
 class ThemeWatch {

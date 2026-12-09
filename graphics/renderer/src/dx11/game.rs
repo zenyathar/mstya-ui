@@ -63,11 +63,20 @@ fn render(swap: *mut IDXGISwapChain, visible: unsafe extern "C" fn() -> u32) -> 
     if cache.as_ref().map(|r| r.0.device_ptr()) != Some(device.get()) {
         *cache = Some(GameRenderer(unsafe { OverlayRenderer::new(device.get())? }));
     }
+    let renderer = &mut cache.as_mut().expect("renderer initialized").0;
+    if let Err(e) = renderer.set_atlas(packet.image()) {
+        // Bad GPU upload is not a permanent hook failure. A new image or a
+        // switch back to built-in can recover. Device loss remains fatal.
+        unsafe { hr("GetDeviceRemovedReason after atlas upload", (*device.get()).GetDeviceRemovedReason())?; }
+        let code = match e { RenderError::HResult(_, code) => code, _ => -2147467259 };
+        LAST_HRESULT.store(code, Ordering::Relaxed);
+        return Ok(2);
+    }
     if unsafe { visible() } == 0 || mstya_frame_is_current(ABI_VERSION, frame.generation, frame.revision) != OK {
         return Ok(2);
     }
     // Advisory visibility/revision check immediately before submission.
-    let drawn = unsafe { cache.as_mut().expect("renderer initialized").0.draw_with_uv(context.get(), target.get(), desc.Width, desc.Height, frame, Some(packet.uvs()))? };
+    let drawn = unsafe { renderer.draw_with_uv(context.get(), target.get(), desc.Width, desc.Height, frame, Some(packet.uvs()))? };
     Ok(if drawn { 1 } else { 0 })
 }
 

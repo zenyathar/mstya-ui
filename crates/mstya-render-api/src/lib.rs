@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 //! Backend-independent, bounded draw commands in viewport pixels.
 pub mod atlas;
+pub mod image;
+pub use image::{AtlasImage, MAX_PNG_BYTES};
 pub use atlas::{AtlasRegion, UvRect};
 
 #[derive(Debug, Clone, Copy, PartialEq)]

@@ -128,24 +128,32 @@ mod app {
         use std::io::Read;
         let mut warp = false;
         let mut theme_path = None;
+        let mut atlas_path = None;
         let mut args = std::env::args_os().skip(1);
         while let Some(arg) = args.next() {
             if arg == "--warp" {
                 warp = true;
             } else if arg == "--theme" && theme_path.is_none() {
                 theme_path = Some(args.next().ok_or("--theme requires a file")?);
+            } else if arg == "--atlas" && atlas_path.is_none() {
+                atlas_path = Some(args.next().ok_or("--atlas requires a file")?);
             } else {
-                return Err("usage: mstya-dx11-preview [--warp] [--theme FILE]".into());
+                return Err("usage: mstya-dx11-preview [--warp] [--theme FILE] [--atlas PNG]".into());
             }
         }
         if let Some(path) = theme_path {
+            let path = std::path::PathBuf::from(path);
             let mut data = Vec::new();
-            std::fs::File::open(path)?.take((ffi::MAX_THEME_BYTES + 1) as u64).read_to_end(&mut data)?;
-            let mut line = 0;
-            let rc = unsafe { ffi::mstya_set_theme(ffi::ABI_VERSION, data.as_ptr(), data.len() as u32, &mut line) };
-            if rc != ffi::OK {
-                return Err(format!("theme rejected: status={rc} line={line}").into());
+            std::fs::File::open(&path)?.take((ffi::MAX_THEME_BYTES + 1) as u64).read_to_end(&mut data)?;
+            let explicit = atlas_path.is_some();
+            let png_path = atlas_path.map(std::path::PathBuf::from).unwrap_or_else(|| path.with_extension("png"));
+            let mut png = Vec::new();
+            if explicit || png_path.is_file() {
+                std::fs::File::open(png_path)?.take((ffi::MAX_PNG_BYTES + 1) as u64).read_to_end(&mut png)?;
             }
+            ffi::apply_theme_bundle(&data, &png).map_err(|(rc, line)| format!("theme/PNG rejected: status={rc} line={line}"))?;
+        } else if atlas_path.is_some() {
+            return Err("--atlas requires --theme".into());
         }
         // SAFETY: all window/graphics operations occur on this one thread;
         // Window outlives PreviewSurface (reverse local drop order).
@@ -224,7 +232,10 @@ mod app {
                 Ok(packet) => {
                     let frame = packet.frame();
                     match ffi::mstya_frame_is_current(ffi::ABI_VERSION, frame.generation, frame.revision) {
-                        ffi::OK => surface.draw_with_uv(frame, Some(packet.uvs()))?,
+                        ffi::OK => {
+                            surface.set_atlas(packet.image())?;
+                            surface.draw_with_uv(frame, Some(packet.uvs()))?;
+                        },
                         ffi::STALE | ffi::BUSY => surface.draw(&AbiFrame::default())?,
                         s => status("freshness", s)?,
                     }

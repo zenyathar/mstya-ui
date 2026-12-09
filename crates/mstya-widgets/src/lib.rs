@@ -1,8 +1,10 @@
 #![forbid(unsafe_code)]
 use mstya_core::StateStore;
 use mstya_layout::Viewport;
-use mstya_render_api::{AtlasRegion, DrawError, DrawList, Quad, Rect, UvRect};
+use mstya_render_api::{AtlasImage, AtlasRegion, DrawError, DrawList, Quad, Rect, UvRect};
 mod theme;
+mod artisan;
+pub use artisan::{Artisan, Sprite};
 pub use theme::{Theme, ThemeError, MAX_THEME_BYTES};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FrameError {
@@ -24,8 +26,15 @@ pub fn build_frame(
     theme: &Theme,
     out: &mut DrawList,
 ) -> Result<(), FrameError> {
+    build_frame_with_atlas(store, width, height, theme, None, out)
+}
+
+pub fn build_frame_with_atlas(
+    store: &StateStore, width: u32, height: u32, theme: &Theme,
+    image: Option<&AtlasImage>, out: &mut DrawList,
+) -> Result<(), FrameError> {
     out.clear();
-    let result = build_inner(store, width, height, theme, out);
+    let result = build_inner(store, width, height, theme, image, out);
     if result.is_err() {
         out.clear();
     }
@@ -36,9 +45,10 @@ fn build_inner(
     width: u32,
     height: u32,
     theme: &Theme,
+    image: Option<&AtlasImage>,
     out: &mut DrawList,
 ) -> Result<(), FrameError> {
-    if !theme.valid() {
+    if !theme.valid() || (theme.artisan && !image.is_some_and(|a| theme.sprites.fits(a))) {
         return Err(FrameError::InvalidTheme);
     }
     let slots = Viewport { width, height }
@@ -60,6 +70,10 @@ fn build_inner(
             continue;
         };
         if !s.in_combat && f >= 0.999 {
+            continue;
+        }
+        if theme.artisan {
+            theme.sprites.draw(image.ok_or(FrameError::InvalidTheme)?, r, f, theme.outline, theme.background, theme.fill[i], out)?;
             continue;
         }
         out.push(Quad {

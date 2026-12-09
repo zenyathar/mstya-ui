@@ -25,10 +25,11 @@ std::mutex theme_gate;
 mstya::ThemeWatch theme_watch;
 void poll_theme(std::uint64_t now) {
     constexpr auto path = "Data/SKSE/Plugins/MSTYAUI.theme";
+    constexpr auto atlas_path = "Data/SKSE/Plugins/MSTYAUI.png";
     try {
         std::unique_lock lock(theme_gate, std::try_to_lock);
         if (!lock || !theme_watch.due(now)) return;
-        auto change = theme_watch.poll(now, mstya::read_theme_file(path, MSTYA_MAX_THEME_BYTES));
+        auto change = theme_watch.poll(now, mstya::read_theme_bundle(path, atlas_path, MSTYA_MAX_THEME_BYTES, MSTYA_MAX_PNG_BYTES));
         if (!change) return;
         using Kind = mstya::ThemeFile::Kind;
         if (change->kind != Kind::content) {
@@ -38,11 +39,13 @@ void poll_theme(std::uint64_t now) {
             return;
         }
         std::uint32_t line = 0;
-        const auto rc = mstya_set_theme(MSTYA_ABI_VERSION,
+        const auto rc = mstya_set_theme_bundle(MSTYA_ABI_VERSION,
             reinterpret_cast<const std::uint8_t*>(change->bytes.data()),
-            static_cast<std::uint32_t>(change->bytes.size()), &line);
+            static_cast<std::uint32_t>(change->bytes.size()),
+            reinterpret_cast<const std::uint8_t*>(change->atlas_bytes.data()),
+            static_cast<std::uint32_t>(change->atlas_bytes.size()), &line);
         if (rc == MSTYA_OK) SKSE::log::info("Theme applied: {} (live reload)", path);
-        else SKSE::log::warn("Theme rejected status={} line={}; keeping current appearance", rc, line);
+        else SKSE::log::warn("Theme/PNG rejected status={} line={}; keeping current appearance", rc, line);
     } catch (const std::exception& e) {
         SKSE::log::warn("Theme reload exception: {}; keeping current appearance", e.what());
     } catch (...) {
@@ -302,7 +305,7 @@ SKSEPluginLoad(const SKSE::LoadInterface* skse)
     if (!skse || skse->IsEditor() || skse->RuntimeVersion() != SKSE::RUNTIME_SSE_1_7_104)
         return false;
     SKSE::Init(skse, {.log = true, .logLevel = spdlog::level::debug, .logName = "MSTYAUI"});
-    SKSE::log::info("MSTYA UI 0.0.5-alpha.2 Nordic Soul / Built-in Atlas");
+    SKSE::log::info("MSTYA UI 0.0.5-alpha.3 Nordic Soul / Artisan");
     if (mstya_abi_version() != MSTYA_ABI_VERSION) {
         SKSE::log::error("Rust ABI mismatch");
         return false;

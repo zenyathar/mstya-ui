@@ -1,28 +1,30 @@
 #![forbid(unsafe_code)]
 use mstya_core::{Snapshot, StateStore, Transition, Vital, Vitals};
-use mstya_render_api::{atlas, Color, DrawList, Quad, UvRect};
-use mstya_widgets::{build_frame, Theme};
+use mstya_render_api::{atlas, AtlasImage, Color, DrawList, Quad, UvRect};
+use mstya_widgets::{build_frame_with_atlas, Theme};
 use std::{fmt::Write as _, path::PathBuf};
 // CPU-only nearest-neighbor approximation of the same atlas. A single SVG
 // opacity group applies straight alpha once; geometry is identical to DX11.
-fn textured_rect(svg: &mut String, q: &Quad) -> std::fmt::Result {
+fn textured_rect(svg: &mut String, q: &Quad, image: Option<&AtlasImage>) -> std::fmt::Result {
     let r = q.rect;
     let Color(red, green, blue, alpha) = q.color;
+    let (width, height, rgba) = image.map_or((atlas::ATLAS_WIDTH, atlas::ATLAS_HEIGHT, &atlas::ATLAS_RGBA[..]), |a| (a.width() as usize, a.height() as usize, a.rgba()));
     let columns = 64;
     let rows = 16;
     write!(svg, r#"<g shape-rendering="crispEdges" opacity="{}">"#, alpha as f32 / 255.)?;
     for y in 0..rows {
         for x in 0..columns {
             let uv = q.uv.at((x as f32 + 0.5) / columns as f32, (y as f32 + 0.5) / rows as f32);
-            let tx = ((uv[0] * atlas::ATLAS_WIDTH as f32) as usize).min(atlas::ATLAS_WIDTH - 1);
-            let ty = ((uv[1] * atlas::ATLAS_HEIGHT as f32) as usize).min(atlas::ATLAS_HEIGHT - 1);
-            let value = atlas::ATLAS_RGBA[(ty * atlas::ATLAS_WIDTH + tx) * 4] as u16;
-            let tint = |c: u8| (c as u16 * value + 127) / 255;
-            write!(svg, r##"<rect x="{}" y="{}" width="{}" height="{}" fill="#{:02x}{:02x}{:02x}"/>"##,
+            let tx = ((uv[0] * width as f32) as usize).min(width - 1);
+            let ty = ((uv[1] * height as f32) as usize).min(height - 1);
+            let p = &rgba[(ty * width + tx) * 4..][..4];
+            if p[3] == 0 { continue; }
+            let tint = |c: u8, value: u8| (c as u16 * value as u16 + 127) / 255;
+            write!(svg, r##"<rect x="{}" y="{}" width="{}" height="{}" fill="#{:02x}{:02x}{:02x}" opacity="{}"/>"##,
                 r.x + r.w * x as f32 / columns as f32,
                 r.y + r.h * y as f32 / rows as f32,
                 r.w / columns as f32, r.h / rows as f32,
-                tint(red), tint(green), tint(blue))?;
+                tint(red,p[0]), tint(green,p[1]), tint(blue,p[2]), p[3] as f32 / 255.)?;
         }
     }
     svg.push_str("</g>");
@@ -33,13 +35,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let output = PathBuf::from(args.next().unwrap_or_else(|| "preview".into()));
     let w: u32 = args.next().unwrap_or_else(|| "1280".into()).parse()?;
     let h: u32 = args.next().unwrap_or_else(|| "720".into()).parse()?;
-    let theme = match args.next() {
-        Some(path) => Theme::load(std::path::Path::new(&path))?,
+    let theme_path = args.next().map(PathBuf::from);
+    let png_path = args.next().map(PathBuf::from);
+    if args.next().is_some() || (png_path.is_some() && theme_path.is_none()) {
+        return Err("usage: mstya-preview [output-dir] [width] [height] [theme-file] [atlas-png]".into());
+    }
+    let theme = match &theme_path {
+        Some(path) => Theme::load(path)?,
         None => Theme::default(),
     };
-    if args.next().is_some() {
-        return Err("usage: mstya-preview [output-dir] [width] [height] [theme-file]".into());
-    }
+    let image = if theme.artisan {
+        let path = png_path.or_else(|| theme_path.as_ref().map(|p| p.with_extension("png"))).ok_or("missing atlas path")?;
+        Some(AtlasImage::load_png(&path)?)
+    } else { None };
     std::fs::create_dir_all(&output)?;
     let mut s = StateStore::new();
     let mut draws = DrawList::new();
@@ -81,13 +89,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             })
             .map_err(|e| format!("snapshot: {e:?}"))?;
         }
-        build_frame(&s, w, h, &theme, &mut draws).map_err(|e| format!("frame: {e:?}"))?;
+        build_frame_with_atlas(&s, w, h, &theme, image.as_ref(), &mut draws).map_err(|e| format!("frame: {e:?}"))?;
         let mut svg = format!(
             r##"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}"><rect width="100%" height="100%" fill="#252d30"/><text x="20" y="32" font-family="sans-serif" font-size="18" fill="#d5d5cd">MSTYA UI / {name}</text>"##
         );
         for q in draws.quads() {
-            if q.uv != UvRect::default() {
-                textured_rect(&mut svg, q)?;
+            if image.is_some() || q.uv != UvRect::default() {
+                textured_rect(&mut svg, q, image.as_ref())?;
                 continue;
             }
             let r = q.rect;

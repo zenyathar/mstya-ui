@@ -2,12 +2,12 @@
 //! Process-lifetime C ABI. Foreign pointers are borrowed for one call only.
 use mstya_core::{Reject, Snapshot, StateStore, Transition, TransitionError, Vital, Vitals};
 use mstya_render_api::{DrawList, Quad};
-pub use mstya_render_api::{atlas, UvRect};
+pub use mstya_render_api::{atlas, AtlasImage, UvRect, MAX_PNG_BYTES};
 pub use mstya_widgets::MAX_THEME_BYTES;
-use mstya_widgets::{build_frame, FrameError, Theme};
+use mstya_widgets::{build_frame_with_atlas, FrameError, Theme};
 use std::mem::{align_of, size_of};
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::{Mutex, OnceLock, TryLockError};
+use std::sync::{Arc, Mutex, OnceLock, TryLockError};
 
 pub const ABI_VERSION: u32 = 1;
 pub const MAX_QUADS: usize = 256;
@@ -80,10 +80,12 @@ impl Default for AbiFrame {
 pub struct RenderFrame {
     frame: AbiFrame,
     uvs: [UvRect; MAX_QUADS],
+    image: Option<Arc<AtlasImage>>,
 }
 impl RenderFrame {
     pub fn frame(&self) -> &AbiFrame { &self.frame }
     pub fn uvs(&self) -> &[UvRect] { &self.uvs[..self.frame.count as usize] }
+    pub fn image(&self) -> Option<&Arc<AtlasImage>> { self.image.as_ref() }
 }
 
 /// Nonblocking acquisition for the in-process Rust renderer.
@@ -150,6 +152,7 @@ struct Bridge {
     revision: u64,
     draw: DrawList,
     theme: Theme,
+    image: Option<Arc<AtlasImage>>,
 }
 
 impl Bridge {
@@ -159,6 +162,7 @@ impl Bridge {
             revision: 0,
             draw: DrawList::new(),
             theme: Theme::default(),
+            image: None,
         }
     }
     fn transition(&mut self, event: Transition) -> Result<u64, u32> {
@@ -182,12 +186,16 @@ impl Bridge {
         self.revision = next;
         Ok(())
     }
-    fn set_theme(&mut self, theme: Theme) -> Result<(), u32> {
-        if !theme.valid() {
+    #[cfg(test)]
+    fn set_theme(&mut self, theme: Theme) -> Result<(), u32> { self.set_bundle(theme, None) }
+    fn set_bundle(&mut self, theme: Theme, image: Option<Arc<AtlasImage>>) -> Result<(), u32> {
+        if !theme.valid() || theme.artisan != image.is_some()
+            || image.as_ref().is_some_and(|a| !theme.sprites.fits(a)) {
             return Err(BAD_VALUE);
         }
         let next = self.revision.checked_add(1).ok_or(EXHAUSTED)?;
         self.theme = theme;
+        self.image = image;
         self.revision = next;
         self.draw.clear();
         Ok(())
@@ -198,10 +206,10 @@ impl Bridge {
         for (uv, q) in uvs.iter_mut().zip(self.draw.quads()) {
             *uv = q.uv;
         }
-        Ok(RenderFrame { frame, uvs })
+        Ok(RenderFrame { frame, uvs, image: self.image.clone() })
     }
     fn frame(&mut self, width: u32, height: u32) -> Result<AbiFrame, u32> {
-        build_frame(&self.store, width, height, &self.theme, &mut self.draw).map_err(
+        build_frame_with_atlas(&self.store, width, height, &self.theme, self.image.as_deref(), &mut self.draw).map_err(
             |e| match e {
                 FrameError::InvalidViewport | FrameError::InvalidTheme => BAD_VALUE,
                 FrameError::Draw(_) => INTERNAL,
@@ -250,49 +258,60 @@ pub extern "C" fn mstya_abi_version() -> u32 {
     ABI_VERSION
 }
 
-/// Parse an owned theme value before locking. Invalid input changes nothing.
-/// Call at startup or from a non-Present task. A successful change invalidates frames.
+/// Parse and decode outside the bridge lock. Commit both or neither.
+/// Error line 0 denotes an image or file-wide error.
+pub fn apply_theme_bundle(data: &[u8], png: &[u8]) -> Result<(), (u32, u32)> {
+    if data.is_empty() || data.len() > MAX_THEME_BYTES || png.len() > MAX_PNG_BYTES {
+        return Err((BAD_SIZE, 0));
+    }
+    let theme = Theme::parse(data).map_err(|e| (BAD_VALUE, e.line))?;
+    let image = if theme.artisan {
+        let image = AtlasImage::decode_png(png).map_err(|_| (BAD_VALUE, 0))?;
+        if !theme.sprites.fits(&image) { return Err((BAD_VALUE, 0)); }
+        Some(Arc::new(image))
+    } else { None };
+    let mut b = bridge().lock().map_err(|_| (INTERNAL, 0))?;
+    // Theme-only changes can reuse the same immutable texture, even if PNG
+    // bytes were re-encoded. The old Arc stays live for in-flight packets.
+    let image = match (image, b.image.as_ref()) {
+        (Some(new), Some(old)) if new.width() == old.width() && new.height() == old.height()
+            && new.rgba() == old.rgba() => Some(Arc::clone(old)),
+        (image, _) => image,
+    };
+    b.set_bundle(theme, image).map_err(|e| (e, 0))
+}
+
+/// Legacy theme-only ABI. Artisan requires mstya_set_theme_bundle.
 /// # Safety
-/// `data` references `bytes` readable, stable bytes; `error_line` references
+/// `data` references `bytes` readable stable bytes; `error_line` references
 /// writable aligned u32 storage disjoint from data. No pointer is retained.
 #[no_mangle]
 pub unsafe extern "C" fn mstya_set_theme(
-    abi: u32,
-    data: *const u8,
-    bytes: u32,
-    error_line: *mut u32,
+    abi: u32, data: *const u8, bytes: u32, error_line: *mut u32,
 ) -> u32 {
-    if abi != ABI_VERSION {
-        return BAD_ABI;
-    }
-    if !pointer_ok(error_line) {
-        return BAD_POINTER;
-    }
-    unsafe {
-        error_line.write(0);
-    }
-    if bytes == 0 || bytes as usize > MAX_THEME_BYTES {
-        return BAD_SIZE;
-    }
-    if data.is_null() {
-        return BAD_POINTER;
-    }
+    unsafe { mstya_set_theme_bundle(abi, data, bytes, std::ptr::null(), 0, error_line) }
+}
+
+/// Additive ABI v1 extension. A null PNG pointer is allowed only at length 0.
+/// # Safety
+/// Both input buffers must be readable, stable for the call, and disjoint from
+/// the aligned writable error_line. No foreign pointer is retained.
+#[no_mangle]
+pub unsafe extern "C" fn mstya_set_theme_bundle(
+    abi: u32, data: *const u8, bytes: u32, png: *const u8, png_bytes: u32, error_line: *mut u32,
+) -> u32 {
+    if abi != ABI_VERSION { return BAD_ABI; }
+    if !pointer_ok(error_line) { return BAD_POINTER; }
+    unsafe { error_line.write(0); }
+    if bytes == 0 || bytes as usize > MAX_THEME_BYTES || png_bytes as usize > MAX_PNG_BYTES { return BAD_SIZE; }
+    if data.is_null() || (png_bytes != 0 && png.is_null()) { return BAD_POINTER; }
     boundary(|| {
         let input = unsafe { std::slice::from_raw_parts(data, bytes as usize) };
-        let theme = match Theme::parse(input) {
-            Ok(theme) => theme,
-            Err(e) => {
-                unsafe {
-                    error_line.write(e.line);
-                }
-                return BAD_VALUE;
-            }
-        };
-        let mut b = match bridge().lock() {
-            Ok(b) => b,
-            Err(_) => return INTERNAL,
-        };
-        status(b.set_theme(theme))
+        let png = if png_bytes == 0 { &[][..] } else { unsafe { std::slice::from_raw_parts(png, png_bytes as usize) } };
+        match apply_theme_bundle(input, png) {
+            Ok(()) => OK,
+            Err((code, line)) => { unsafe { error_line.write(line); } code }
+        }
     })
 }
 
@@ -533,6 +552,25 @@ mod tests {
             let packet = get_render_frame(1920, 1080).unwrap();
             assert_eq!(packet.frame().revision, token.1);
             assert!(packet.uvs().iter().all(|uv| *uv == UvRect::default()));
+            let theme = include_bytes!("../../../assets/themes/artisan.theme");
+            let png = include_bytes!("../../../assets/themes/artisan.png");
+            assert_eq!(apply_theme_bundle(theme, b"bad"), Err((BAD_VALUE, 0)));
+            assert_eq!(mstya_frame_is_current(abi, token.0, token.1), OK);
+            apply_theme_bundle(theme, png).unwrap();
+            let artisan = get_render_frame(1920, 1080).unwrap();
+            assert_eq!(artisan.frame().count, 33);
+            assert!(artisan.image().is_some());
+            assert_eq!(mstya_frame_is_current(abi, token.0, token.1), STALE);
+            let rev = artisan.frame().revision;
+            assert_eq!(apply_theme_bundle(theme, &png[..png.len()/2]), Err((BAD_VALUE, 0)));
+            assert_eq!(mstya_frame_is_current(abi, g, rev), OK);
+            apply_theme_bundle(theme, png).unwrap();
+            let next = get_render_frame(1920, 1080).unwrap();
+            assert!(Arc::ptr_eq(artisan.image().unwrap(), next.image().unwrap()));
+            apply_theme_bundle(good, &[]).unwrap();
+            assert!(get_render_frame(1920, 1080).unwrap().image().is_none());
+            // Old packet still owns the original atlas after switching back.
+            assert_eq!(artisan.image().unwrap().width(), 128);
             // Deliberately hold the producer mutex: render must skip, not block.
             let guard = bridge().lock().unwrap();
             assert_eq!(get_render_frame(1920, 1080).err(), Some(BUSY));

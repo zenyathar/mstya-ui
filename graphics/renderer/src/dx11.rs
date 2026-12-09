@@ -3,13 +3,14 @@
 mod overlay;
 mod game;
 use crate::mesh::{Mesh, MeshError, Vertex, MAX_VERTICES};
-use mstya_ffi::{atlas, AbiFrame, UvRect};
+use mstya_ffi::{atlas, AbiFrame, AtlasImage, UvRect};
 pub use overlay::{run_overlay_self_test, OverlayRenderer};
 use std::{
     marker::PhantomData,
     mem::{size_of, zeroed},
     ptr::{null, null_mut},
     rc::Rc,
+    sync::Arc,
 };
 use winapi::{
     shared::{
@@ -122,6 +123,26 @@ fn shader(entry: &[u8], target: &[u8]) -> Result<Com<ID3DBlob>, RenderError> {
     blob.checked("D3DCompile")
 }
 
+fn create_atlas_view(device: &Com<ID3D11Device>, width: u32, height: u32, rgba: &[u8]) -> Result<Com<ID3D11ShaderResourceView>, RenderError> {
+    if width == 0 || height == 0 || width > 512 || height > 512
+        || rgba.len() != width as usize * height as usize * 4 { return Err(RenderError::InvalidSize); }
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: width, Height: height, MipLevels: 1, ArraySize: 1,
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Usage: D3D11_USAGE_IMMUTABLE, BindFlags: D3D11_BIND_SHADER_RESOURCE,
+        CPUAccessFlags: 0, MiscFlags: 0,
+    };
+    let initial = D3D11_SUBRESOURCE_DATA { pSysMem: rgba.as_ptr().cast(), SysMemPitch: width*4, SysMemSlicePitch: width*height*4 };
+    let mut texture = Com::<ID3D11Texture2D>::empty();
+    let mut view = Com::<ID3D11ShaderResourceView>::empty();
+    // D3D11 copies the initial bytes synchronously. SRV retains the texture.
+    unsafe { hr("Create atlas texture", (*device.get()).CreateTexture2D(&desc, &initial, texture.out()))?; }
+    let texture = texture.checked("atlas texture")?;
+    unsafe { hr("Create atlas SRV", (*device.get()).CreateShaderResourceView(texture.get().cast(), null(), view.out()))?; }
+    view.checked("atlas SRV")
+}
+
 struct Pipeline {
     vertex: Com<ID3D11VertexShader>,
     pixel: Com<ID3D11PixelShader>,
@@ -130,9 +151,39 @@ struct Pipeline {
     blend: Com<ID3D11BlendState>,
     raster: Com<ID3D11RasterizerState>,
     atlas: Com<ID3D11ShaderResourceView>,
+    external: Option<(Arc<AtlasImage>, Com<ID3D11ShaderResourceView>)>,
+    rejected: Option<(Arc<AtlasImage>, i32)>,
     sampler: Com<ID3D11SamplerState>,
 }
 impl Pipeline {
+    fn active_atlas(&self) -> *mut ID3D11ShaderResourceView {
+        self.external.as_ref().map_or_else(|| self.atlas.get(), |(_, view)| view.get())
+    }
+    fn select_atlas(&mut self, device: &Com<ID3D11Device>, image: Option<&Arc<AtlasImage>>) -> Result<(), RenderError> {
+        let Some(image) = image else {
+            self.external = None;
+            self.rejected = None;
+            return Ok(());
+        };
+        if self.external.as_ref().is_some_and(|(old, _)| Arc::ptr_eq(old, image)) { return Ok(()); }
+        if let Some((old, code)) = &self.rejected {
+            if Arc::ptr_eq(old, image) { return Err(RenderError::HResult("atlas previously rejected", *code)); }
+        }
+        match create_atlas_view(device, image.width(), image.height(), image.rgba()) {
+            Ok(view) => {
+                self.external = Some((Arc::clone(image), view));
+                self.rejected = None;
+                Ok(())
+            }
+            Err(e) => {
+                let code = match &e { RenderError::HResult(_, code) => *code, _ => -2147467259 };
+                self.rejected = Some((Arc::clone(image), code));
+                // Never replace a live SRV with a failed upload. Caller must not
+                // submit geometry for the rejected atlas against the old SRV.
+                Err(e)
+            }
+        }
+    }
     fn new(device: &Com<ID3D11Device>) -> Result<Self, RenderError> {
         let vs = shader(b"vs_main\0", b"vs_5_0\0")?;
         let ps = shader(b"ps_main\0", b"ps_5_0\0")?;
@@ -142,7 +193,6 @@ impl Pipeline {
         let mut buffer = Com::empty();
         let mut blend = Com::empty();
         let mut raster = Com::empty();
-        let mut atlas_view = Com::empty();
         let mut sampler = Com::empty();
         // SAFETY: valid device and shader blobs; fixed initialized descriptions and output slots.
         unsafe {
@@ -213,28 +263,6 @@ impl Pipeline {
                 StructureByteStride: 0,
             };
             hr("CreateBuffer", d.CreateBuffer(&desc, null(), buffer.out()))?;
-            // One immutable, single-mip texture per device. The SRV owns its resource.
-            let tex_desc = D3D11_TEXTURE2D_DESC {
-                Width: atlas::ATLAS_WIDTH as u32,
-                Height: atlas::ATLAS_HEIGHT as u32,
-                MipLevels: 1,
-                ArraySize: 1,
-                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                Usage: D3D11_USAGE_IMMUTABLE,
-                BindFlags: D3D11_BIND_SHADER_RESOURCE,
-                CPUAccessFlags: 0,
-                MiscFlags: 0,
-            };
-            let initial = D3D11_SUBRESOURCE_DATA {
-                pSysMem: atlas::ATLAS_RGBA.as_ptr().cast(),
-                SysMemPitch: (atlas::ATLAS_WIDTH * 4) as u32,
-                SysMemSlicePitch: atlas::ATLAS_BYTES as u32,
-            };
-            let mut tex = Com::<ID3D11Texture2D>::empty();
-            hr("Create atlas texture", d.CreateTexture2D(&tex_desc, &initial, tex.out()))?;
-            let tex = tex.checked("atlas texture")?;
-            hr("Create atlas SRV", d.CreateShaderResourceView(tex.get().cast(), null(), atlas_view.out()))?;
             let sampler_desc = D3D11_SAMPLER_DESC {
                 Filter: D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT,
                 AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
@@ -288,7 +316,9 @@ impl Pipeline {
             buffer: buffer.checked("buffer")?,
             blend: blend.checked("blend")?,
             raster: raster.checked("raster")?,
-            atlas: atlas_view.checked("atlas SRV")?,
+            atlas: create_atlas_view(device, atlas::ATLAS_WIDTH as u32, atlas::ATLAS_HEIGHT as u32, &atlas::ATLAS_RGBA)?,
+            external: None,
+            rejected: None,
             sampler: sampler.checked("atlas sampler")?,
         })
     }
@@ -417,7 +447,12 @@ impl PreviewSurface {
         self.height = height;
         self.create_target()
     }
+    /// Select the image belonging to the next frame, on the preview thread.
+    pub fn set_atlas(&mut self, image: Option<&Arc<AtlasImage>>) -> Result<(), RenderError> {
+        self.pipeline.select_atlas(&self.device, image)
+    }
     pub fn draw(&mut self, frame: &AbiFrame) -> Result<(), RenderError> {
+        if frame.count != 0 { self.set_atlas(None)?; }
         self.draw_with_uv(frame, None)
     }
     pub fn draw_with_uv(&mut self, frame: &AbiFrame, uvs: Option<&[UvRect]>) -> Result<(), RenderError> {
@@ -462,7 +497,7 @@ impl PreviewSurface {
                 c.IASetVertexBuffers(0, 1, &p.buffer.get(), &stride, &offset);
                 c.VSSetShader(p.vertex.get(), null(), 0);
                 c.PSSetShader(p.pixel.get(), null(), 0);
-                c.PSSetShaderResources(0, 1, &p.atlas.get());
+                c.PSSetShaderResources(0, 1, &p.active_atlas());
                 c.PSSetSamplers(0, 1, &p.sampler.get());
                 c.OMSetBlendState(p.blend.get(), &[0.0; 4], u32::MAX);
                 c.Draw(self.mesh.vertices().len() as u32, 0);

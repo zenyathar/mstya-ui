@@ -1,6 +1,7 @@
 //! Versioned, dependency-free theme configuration. No engine or GPU objects.
 use mstya_layout::{Anchor, VitalsLayout};
 use mstya_render_api::Color;
+use crate::{Artisan, Sprite};
 use std::{fmt, io::Read, path::Path};
 
 pub const MAX_THEME_BYTES: usize = 8192;
@@ -15,6 +16,8 @@ pub struct Theme {
     pub inset_ratio: f32,
     /// Opt-in built-in atlas; old theme files remain solid.
     pub textured: bool,
+    pub artisan: bool,
+    pub sprites: Artisan,
 }
 impl Default for Theme {
     fn default() -> Self {
@@ -29,6 +32,8 @@ impl Default for Theme {
             layout: VitalsLayout::default(),
             inset_ratio: 0.15,
             textured: false,
+            artisan: false,
+            sprites: Artisan::default(),
         }
     }
 }
@@ -79,6 +84,7 @@ fn number(value: &str, min: f32, max: f32) -> Option<f32> {
 impl Theme {
     pub fn valid(&self) -> bool {
         self.layout.valid() && (0.02..=0.45).contains(&self.inset_ratio)
+            && (!self.artisan || (!self.textured && self.sprites.valid()))
     }
     /// Parse transactionally over defaults. Unknown/duplicate keys are errors.
     /// Format is MSTYA key=value v1, not TOML. Only whole-line comments.
@@ -89,7 +95,7 @@ impl Theme {
         }
         let text = std::str::from_utf8(bytes).map_err(|_| err(0, "expected UTF-8"))?;
         let mut theme = Self::default();
-        let mut seen = 0u16;
+        let mut seen = 0u32;
         for (i, line) in text.trim_start_matches('\u{feff}').lines().enumerate() {
             let n = (i + 1) as u32;
             let line = line.trim();
@@ -117,9 +123,16 @@ impl Theme {
                 "offset_y" => 11,
                 "inset_ratio" => 12,
                 "texture" => 13,
+                "sprite_frame" => 14,
+                "sprite_track" => 15,
+                "sprite_fill" => 16,
+                "sprite_cap" => 17,
+                "frame_slice" => 18,
+                "frame_border" => 19,
+                "cap_width" => 20,
                 _ => return Err(err(n, "unknown key")),
             };
-            let mask = 1u16 << index;
+            let mask = 1u32 << index;
             if seen & mask != 0 {
                 return Err(err(n, "duplicate key"));
             }
@@ -140,16 +153,27 @@ impl Theme {
                 10 => theme.layout.offset_x = number(value, -1000., 1000.).ok_or_else(invalid)?,
                 11 => theme.layout.offset_y = number(value, -1000., 1000.).ok_or_else(invalid)?,
                 12 => theme.inset_ratio = number(value, 0.02, 0.45).ok_or_else(invalid)?,
-                13 => theme.textured = match value {
-                    "none" => false,
-                    "nordic" => true,
+                13 => match value {
+                    "none" => {},
+                    "nordic" => theme.textured = true,
+                    "artisan" => theme.artisan = true,
                     _ => return Err(invalid()),
                 },
+                14 => theme.sprites.frame = Sprite::parse(value).ok_or_else(invalid)?,
+                15 => theme.sprites.track = Sprite::parse(value).ok_or_else(invalid)?,
+                16 => theme.sprites.fill = Sprite::parse(value).ok_or_else(invalid)?,
+                17 => theme.sprites.cap = if value == "none" { None } else { Some(Sprite::parse(value).ok_or_else(invalid)?) },
+                18 => theme.sprites.slice = value.parse::<u32>().ok().filter(|v| (1..=128).contains(v)).ok_or_else(invalid)?,
+                19 => theme.sprites.border = number(value, 0.5, 32.).ok_or_else(invalid)?,
+                20 => theme.sprites.cap_width = number(value, 0.5, 64.).ok_or_else(invalid)?,
                 _ => unreachable!(),
             }
         }
         if seen & 1 == 0 {
             return Err(err(0, "missing version=1"));
+        }
+        if !theme.valid() || (!theme.artisan && seen & !((1u32 << 14)-1) != 0) {
+            return Err(err(0, "invalid artisan sprite configuration"));
         }
         Ok(theme)
     }
@@ -192,6 +216,20 @@ mod tests {
         assert!(Theme::parse(include_bytes!("../../../assets/themes/nordic-soul-textured.theme")).unwrap().textured);
         assert_eq!(Theme::parse(b"version=1\ntexture=external").unwrap_err().line, 2);
         assert_eq!(Theme::parse(b"version=1\ntexture=none\ntexture=nordic").unwrap_err().line, 3);
+    }
+    #[test]
+    fn artisan_config_validation() {
+        let t = Theme::parse(include_bytes!("../../../assets/themes/artisan.theme")).unwrap();
+        assert!(t.artisan && !t.textured);
+        assert_eq!(t.sprites.slice, 6);
+        assert!(Theme::parse(b"version=1\ntexture=artisan\nsprite_cap=none").unwrap().sprites.cap.is_none());
+        for data in [b"version=1\ntexture=artisan\nframe_slice=12".as_slice(),
+            b"version=1\ntexture=artisan\nsprite_fill=500,0,20,2",
+            b"version=1\ntexture=artisan\nsprite_track=0,0,0,1",
+            b"version=1\ntexture=artisan\nframe_border=NaN",
+            b"version=1\ntexture=nordic\nsprite_cap=none"] {
+            assert!(Theme::parse(data).is_err());
+        }
     }
     #[test]
     fn rejects_bad_config() {

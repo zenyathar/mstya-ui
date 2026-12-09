@@ -12,6 +12,7 @@ enum {
     MSTYA_ABI_VERSION = 1,
     MSTYA_MAX_QUADS = 256,
     MSTYA_MAX_THEME_BYTES = 8192,
+    MSTYA_MAX_PNG_BYTES = 2 * 1024 * 1024,
     MSTYA_OK = 0, MSTYA_BAD_ABI = 1, MSTYA_BAD_POINTER = 2,
     MSTYA_BAD_SIZE = 3, MSTYA_BAD_VALUE = 4, MSTYA_WRONG_PHASE = 5,
     MSTYA_WRONG_GENERATION = 6, MSTYA_OUT_OF_ORDER = 7,
@@ -53,6 +54,10 @@ uint32_t mstya_abi_version(void);
  * Call at startup or from a non-Present task; safe with concurrent frame reads. */
 uint32_t mstya_set_theme(uint32_t abi, const uint8_t* data, uint32_t bytes,
                          uint32_t* error_line);
+/* Atomic CPU theme + PNG replacement. Missing/invalid PNG leaves old bundle.
+ * PNG may be null only with png_bytes == 0. ABI structs are unchanged. */
+uint32_t mstya_set_theme_bundle(uint32_t abi, const uint8_t* data, uint32_t bytes,
+                                const uint8_t* png, uint32_t png_bytes, uint32_t* error_line);
 uint32_t mstya_transition(uint32_t abi, uint32_t event, uint64_t* generation);
 uint32_t mstya_publish(uint32_t abi, const MstyaSnapshot* snapshot, uint32_t bytes);
 uint32_t mstya_get_frame(uint32_t abi, uint32_t width, uint32_t height,
