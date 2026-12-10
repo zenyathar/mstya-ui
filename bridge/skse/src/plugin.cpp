@@ -4,6 +4,7 @@
 #include "present.hpp"
 #include "freshness.hpp"
 #include "theme_watch.hpp"
+#include "anatomy.hpp"
 #include <chrono>
 #include <filesystem>
 #include <atomic>
@@ -197,6 +198,14 @@ void capture_task()
         // guard, not a proof of engine lifetime if Skyrim changes threading.
         const auto snapshot = read_player();
         observe_renderer();
+        if (snapshot && mstya::anatomy::enabled) {
+            auto report = mstya::anatomy::poll(clock_ms(), ticket->generation, snapshot->flags);
+            if (report) {
+                bool current = false;
+                { std::scoped_lock lock(gate); current = session.current(*ticket); }
+                if (current) SKSE::log::info("{}", *report);
+            }
+        }
         std::scoped_lock lock(gate);
         if (!session.current(*ticket)) return; // never retag already-read data
         if (!snapshot) {
@@ -314,6 +323,7 @@ SKSEPluginLoad(const SKSE::LoadInterface* skse)
     std::error_code ec;
     experimental_present = std::filesystem::is_regular_file("Data/SKSE/Plugins/MSTYAUI.enable-present", ec);
     SKSE::log::info("Experimental Present hook: {} (file flag; restart to change)", experimental_present ? "ON" : "OFF");
+    mstya::anatomy::configure();
     const auto* messages = SKSE::GetMessagingInterface();
     if (!messages || !SKSE::GetTaskInterface() || !messages->RegisterListener(on_message)) {
         SKSE::log::error("required SKSE interfaces unavailable");
