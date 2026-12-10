@@ -2,16 +2,16 @@
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 root="$PWD"
-: "${COMMONLIB_ROOT:=$HOME/Projects/MSTYA/CommonLibSSE-NG-mstya-v7.5.4}"
+: "${COMMONLIB_ROOT:=$HOME/Projects/MSTYA/CommonLibSSE-NG-mstya-v20.0.0}"
 : "${XWIN_SYSROOT:=$HOME/xwin-out}"
-: "${MSTYA_DEPS_PREFIX:=$HOME/Projects/skse-dev/cno-reload-fix/build-linux/vcpkg_installed/x64-windows-clangcl}"
-: "${MSTYA_BUILD_DIR:=$root/build-skse}"
+: "${MSTYA_DEPS_PREFIX:=$root/build-skse-v20-deps/vcpkg_installed/x64-windows-clangcl}"
+: "${MSTYA_BUILD_DIR:=$root/build-skse-v20}"
 : "${JOBS:=4}"
 for cmd in cargo rustc git cmake ninja clang-cl lld-link; do command -v "$cmd" >/dev/null; done
-pin=c5424463bba9af0d75cde8640ba7ddd4cacb9e39
+pin=98f770bff0b3ea4e3be5be4a12b2cf385c270554
 if [[ ! -d "$COMMONLIB_ROOT" ]] || [[ "$(git -C "$COMMONLIB_ROOT" rev-parse HEAD 2>/dev/null || true)" != "$pin" ]]; then
-    echo "Expected CommonLibSSE-NG v7.5.4 at $COMMONLIB_ROOT" >&2
-    echo "See docs/skse-alpha2.md (clone the pinned checkout separately)." >&2
+    echo "Expected CommonLibSSE-NG v20.0.0 at $COMMONLIB_ROOT" >&2
+    echo "Use the separate v20.0.0 source checkout." >&2
     exit 1
 fi
 if [[ -n "$(git -C "$COMMONLIB_ROOT" status --porcelain --untracked-files=no)" ]]; then
@@ -56,8 +56,8 @@ done
 printf '%s\n' "$libs" > "$MSTYA_BUILD_DIR/rust-graphics-native-libs.txt"
 rustc -Vv > "$MSTYA_BUILD_DIR/rust-graphics-version.txt"
 native_libs="$(IFS=';'; echo "${libarray[*]}")"
-# Reuse only dependency libraries from the CNO prefix; no CommonLib headers/lib
-# are obtained through find_package. CommonLib is built from its pinned source.
+# Use the dedicated v20 dependency prefix; CommonLib itself is built from
+# its pinned source checkout.
 cmake -S bridge/skse -B "$MSTYA_BUILD_DIR" -G Ninja \
     -DCMAKE_TOOLCHAIN_FILE="$COMMONLIB_ROOT/cmake/toolchain-linux-clangcl.cmake" \
     -DXWIN_SYSROOT="$XWIN_SYSROOT" \

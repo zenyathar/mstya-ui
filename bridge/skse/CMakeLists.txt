@@ -40,8 +40,8 @@ target_link_libraries(mstya-present-test PRIVATE mstya_rust d3d11.lib dxgi.lib d
 find_package(Git REQUIRED)
 execute_process(COMMAND "${GIT_EXECUTABLE}" -C "${MSTYA_COMMONLIB_ROOT}" rev-parse HEAD
     RESULT_VARIABLE git_status OUTPUT_VARIABLE commonlib_sha OUTPUT_STRIP_TRAILING_WHITESPACE)
-if(NOT git_status EQUAL 0 OR NOT commonlib_sha STREQUAL "c5424463bba9af0d75cde8640ba7ddd4cacb9e39")
-    message(FATAL_ERROR "CommonLibSSE-NG must be pinned at v7.5.4 / c542446; see docs/skse-alpha2.md")
+if(NOT git_status EQUAL 0 OR NOT commonlib_sha STREQUAL "98f770bff0b3ea4e3be5be4a12b2cf385c270554")
+    message(FATAL_ERROR "CommonLibSSE-NG must be pinned at v20.0.0 / 98f770b; use the dedicated dependency prefix")
 endif()
 set(COMMONLIB_PREBUILT OFF CACHE BOOL "Build matching source" FORCE)
 set(COMMONLIB_PREBUILT_DIR "" CACHE PATH "Do not use prebuilt" FORCE)
